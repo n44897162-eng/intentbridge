@@ -6,7 +6,7 @@
  */
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { copyFileSync, existsSync, mkdirSync, readdirSync, statSync, unlinkSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, relative, isAbsolute, resolve } from 'node:path';
 import { hashJson, type Flow } from '@intentbridge/action-ir';
 
 export const DB_SCHEMA_VERSION = 1;
@@ -243,8 +243,11 @@ export class AppDatabase {
   /** Restores a backup file into place. The caller must reopen the database. */
   restoreFrom(backupPath: string): void {
     const resolved = resolve(backupPath);
-    const backups = join(this.dataDir, 'backups');
-    if (!resolved.startsWith(backups + '/') || !existsSync(resolved)) {
+    const backups = resolve(this.dataDir, 'backups');
+    // Containment must use the platform separator: join() yields '\\' on
+    // Windows, so a hard-coded '/' prefix check rejected every real backup.
+    const inside = relative(backups, resolved);
+    if (!inside || inside.startsWith('..') || isAbsolute(inside) || !existsSync(resolved)) {
       throw new Error('backup path is outside the backups directory');
     }
     this.close();
