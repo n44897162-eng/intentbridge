@@ -74,7 +74,9 @@ function buildAndroid() {
   const gradleVersion = spawnSync(gradle, ['--version'], { encoding: 'utf8' }).stdout ?? '';
   const major = Number((gradleVersion.match(/Gradle (\d+)\./) ?? [])[1]);
   if (Number.isFinite(major) && major !== 8) {
-    console.log(`ANDROID BUILD: NOT_RUN (needs Gradle 8.x, found ${major}.x at ${gradle}; set GRADLE_COMMAND)`);
+    console.log(
+      `ANDROID BUILD: NOT_RUN (needs Gradle 8.x, found ${major}.x at ${gradle}; set GRADLE_COMMAND)`,
+    );
     return;
   }
   const javaHome =
@@ -158,7 +160,9 @@ function buildAndroid() {
      not install the NDK, only the dedicated Android compile job does. Failing
      here made every branch red for a step it explicitly cannot cover. */
   if (!jniReady) {
-    console.log('ANDROID BUILD: PARTIAL (APK compile/package PASS; JNI NOT_RUN - NDK or Rust Android target missing, device runtime NOT_RUN)');
+    console.log(
+      'ANDROID BUILD: PARTIAL (APK compile/package PASS; JNI NOT_RUN - NDK or Rust Android target missing, device runtime NOT_RUN)',
+    );
     return;
   }
   console.log('ANDROID BUILD: PASS (APK compile/package + JNI; device runtime NOT_RUN)');
