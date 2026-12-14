@@ -30,6 +30,15 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y xvfb
+      # The runner image ships Gradle 9.x, which cannot resolve the Kotlin
+      # plugin this project pins (2.0.21); the Android compile job downloads 8.9
+      # for exactly that reason. Do the same here so the platform build step is
+      # a real check rather than a NOT_RUN.
+      - name: Install Gradle 8.9
+        run: |
+          curl -sSL https://services.gradle.org/distributions/gradle-8.9-bin.zip -o /tmp/gradle.zip
+          sudo unzip -q /tmp/gradle.zip -d /opt/gradle
+          echo "GRADLE_COMMAND=/opt/gradle/gradle-8.9/bin/gradle" >> "$GITHUB_ENV"
       - name: Install JS dependencies
         run: pnpm install --frozen-lockfile
       - name: Install Playwright Chromium (extension tests need an unbranded build)

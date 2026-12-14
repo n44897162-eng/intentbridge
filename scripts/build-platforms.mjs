@@ -66,6 +66,17 @@ function buildAndroid() {
     console.log('ANDROID BUILD: NOT_RUN (Android SDK or Gradle not found)');
     return;
   }
+  /* The wrapper-less builds here need the Gradle 8.x line. Gradle 9 changed
+     plugin resolution enough that 'org.jetbrains.kotlin.android:2.0.21' is no
+     longer found, which reads as a missing plugin rather than a version
+     problem. The CI image ships 9.x on PATH, so refuse it explicitly instead
+     of failing deep inside Gradle with a misleading message. */
+  const gradleVersion = spawnSync(gradle, ['--version'], { encoding: 'utf8' }).stdout ?? '';
+  const major = Number((gradleVersion.match(/Gradle (\d+)\./) ?? [])[1]);
+  if (Number.isFinite(major) && major !== 8) {
+    console.log(`ANDROID BUILD: NOT_RUN (needs Gradle 8.x, found ${major}.x at ${gradle}; set GRADLE_COMMAND)`);
+    return;
+  }
   const javaHome =
     env.JAVA_HOME ??
     spawnSync('bash', ['-lc', 'dirname $(dirname $(readlink -f $(which java)))'], {
