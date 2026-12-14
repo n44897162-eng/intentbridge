@@ -102,4 +102,7 @@ jobs:
       - name: Build native library and APKs
         run: |
           export GRADLE_COMMAND=/opt/gradle/gradle-8.9/bin/gradle
+          # Maven Central occasionally 5xxs a single artifact (jsr305 was the one
+          # that bit us); Gradle retries transient failures with these.
+          export GRADLE_OPTS="-Dorg.gradle.internal.repository.max.retries=8 -Dorg.gradle.internal.repository.initial.backoff=1000"
           node scripts/build-platforms.mjs
