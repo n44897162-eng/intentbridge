@@ -78,7 +78,12 @@ function buildAndroid() {
     JAVA_HOME: javaHome,
     GRADLE_USER_HOME: env.GRADLE_USER_HOME ?? resolve(home, '.gradle'),
   };
-  const ndk = resolve(androidHome, 'ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin');
+  /* Resolve the NDK from what is installed rather than a pinned revision. The
+     NDK directory is named after the revision, so a stale pin silently turned a
+     present NDK into "JNI: NOT_RUN". */
+  const ndkRoot = resolve(androidHome, 'ndk');
+  const ndkVersion = existsSync(ndkRoot) ? (readdirSync(ndkRoot).sort().at(-1) ?? '') : '';
+  const ndk = resolve(ndkRoot, ndkVersion, 'toolchains/llvm/prebuilt/linux-x86_64/bin');
   const rustupTargets = spawnSync('rustup', ['target', 'list', '--installed'], {
     encoding: 'utf8',
   });
@@ -135,11 +140,17 @@ function buildAndroid() {
     { env: androidEnv },
   );
   if (app.status !== 0 || fixture.status !== 0) process.exit(app.status || fixture.status || 1);
+  /* This script's contract (see the header): a *missing* toolchain is NOT_RUN,
+     only a present-but-failing one fails closed. Without the JNI libraries the
+     APK still compiles and packages, but would throw at System.loadLibrary on
+     a device. That is "not verified", not "broken" - the Linux verify job does
+     not install the NDK, only the dedicated Android compile job does. Failing
+     here made every branch red for a step it explicitly cannot cover. */
   if (!jniReady) {
-    console.error('ANDROID BUILD: FAILED (JNI unavailable; APK would fail System.loadLibrary)');
-    process.exit(1);
+    console.log('ANDROID BUILD: PARTIAL (APK compile/package PASS; JNI NOT_RUN - NDK or Rust Android target missing, device runtime NOT_RUN)');
+    return;
   }
-  console.log('ANDROID BUILD: PASS (APK compile/package; device runtime NOT_RUN)');
+  console.log('ANDROID BUILD: PASS (APK compile/package + JNI; device runtime NOT_RUN)');
 }
 
 buildWindows();
