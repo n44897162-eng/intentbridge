@@ -31,7 +31,14 @@ const steps = [
   ],
   ['js build', 'pnpm', ['-r', '--if-present', 'run', 'build']],
   ['typecheck', 'node', ['scripts/typecheck.mjs']],
-  ['platform builds (optional toolchains)', 'node', ['scripts/build-platforms.mjs']],
+  /* The Windows and Android compile jobs build these two slices on their own
+     runners. Rebuilding them here duplicated that work and made the Linux gate
+     fail whenever Maven Central rate-limited the shared runner IP (429), even
+     though both dedicated jobs were green. Keep the step for local `pnpm gate`
+     runs, but let CI opt out with IB_SKIP_PLATFORM_BUILDS=1. */
+  ...(process.env.IB_SKIP_PLATFORM_BUILDS === '1'
+    ? []
+    : [['platform builds (optional toolchains)', 'node', ['scripts/build-platforms.mjs']]]),
   ['tests (unit + e2e + drift + soak)', 'pnpm', ['exec', 'vitest', 'run']],
   ['lint', 'node', ['scripts/lint.mjs']],
   ['format check', 'pnpm', ['exec', 'prettier', '--check', '.']],

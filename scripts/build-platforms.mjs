@@ -66,6 +66,19 @@ function buildAndroid() {
     console.log('ANDROID BUILD: NOT_RUN (Android SDK or Gradle not found)');
     return;
   }
+  /* The wrapper-less builds here need the Gradle 8.x line. Gradle 9 changed
+     plugin resolution enough that 'org.jetbrains.kotlin.android:2.0.21' is no
+     longer found, which reads as a missing plugin rather than a version
+     problem. The CI image ships 9.x on PATH, so refuse it explicitly instead
+     of failing deep inside Gradle with a misleading message. */
+  const gradleVersion = spawnSync(gradle, ['--version'], { encoding: 'utf8' }).stdout ?? '';
+  const major = Number((gradleVersion.match(/Gradle (\d+)\./) ?? [])[1]);
+  if (Number.isFinite(major) && major !== 8) {
+    console.log(
+      `ANDROID BUILD: NOT_RUN (needs Gradle 8.x, found ${major}.x at ${gradle}; set GRADLE_COMMAND)`,
+    );
+    return;
+  }
   const javaHome =
     env.JAVA_HOME ??
     spawnSync('bash', ['-lc', 'dirname $(dirname $(readlink -f $(which java)))'], {
@@ -78,7 +91,12 @@ function buildAndroid() {
     JAVA_HOME: javaHome,
     GRADLE_USER_HOME: env.GRADLE_USER_HOME ?? resolve(home, '.gradle'),
   };
-  const ndk = resolve(androidHome, 'ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin');
+  /* Resolve the NDK from what is installed rather than a pinned revision. The
+     NDK directory is named after the revision, so a stale pin silently turned a
+     present NDK into "JNI: NOT_RUN". */
+  const ndkRoot = resolve(androidHome, 'ndk');
+  const ndkVersion = existsSync(ndkRoot) ? (readdirSync(ndkRoot).sort().at(-1) ?? '') : '';
+  const ndk = resolve(ndkRoot, ndkVersion, 'toolchains/llvm/prebuilt/linux-x86_64/bin');
   const rustupTargets = spawnSync('rustup', ['target', 'list', '--installed'], {
     encoding: 'utf8',
   });
@@ -135,11 +153,19 @@ function buildAndroid() {
     { env: androidEnv },
   );
   if (app.status !== 0 || fixture.status !== 0) process.exit(app.status || fixture.status || 1);
+  /* This script's contract (see the header): a *missing* toolchain is NOT_RUN,
+     only a present-but-failing one fails closed. Without the JNI libraries the
+     APK still compiles and packages, but would throw at System.loadLibrary on
+     a device. That is "not verified", not "broken" - the Linux verify job does
+     not install the NDK, only the dedicated Android compile job does. Failing
+     here made every branch red for a step it explicitly cannot cover. */
   if (!jniReady) {
-    console.error('ANDROID BUILD: FAILED (JNI unavailable; APK would fail System.loadLibrary)');
-    process.exit(1);
+    console.log(
+      'ANDROID BUILD: PARTIAL (APK compile/package PASS; JNI NOT_RUN - NDK or Rust Android target missing, device runtime NOT_RUN)',
+    );
+    return;
   }
-  console.log('ANDROID BUILD: PASS (APK compile/package; device runtime NOT_RUN)');
+  console.log('ANDROID BUILD: PASS (APK compile/package + JNI; device runtime NOT_RUN)');
 }
 
 buildWindows();

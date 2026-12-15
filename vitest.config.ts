@@ -18,6 +18,11 @@ export default defineConfig({
     include: ['tests/**/*.test.ts'],
     environment: 'node',
     testTimeout: 30_000,
+    /* beforeAll in the e2e suites launches Chromium and boots the web fixture;
+       the default 10 s hook budget is not enough on a cold CI runner, so the
+       e2e files failed with "Hook timed out in 10000ms" before reaching a
+       single assertion. Give hooks the same generous budget. */
+    hookTimeout: 60_000,
     fileParallelism: false,
     pool: 'forks',
     poolOptions: { forks: { singleFork: true, execArgv: ['--expose-gc'] } },

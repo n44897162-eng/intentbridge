@@ -30,11 +30,25 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y xvfb
+      # The runner image ships Gradle 9.x, which cannot resolve the Kotlin
+      # plugin this project pins (2.0.21); the Android compile job downloads 8.9
+      # for exactly that reason. Do the same here so the platform build step is
+      # a real check rather than a NOT_RUN.
+      - name: Install Gradle 8.9
+        run: |
+          curl -sSL https://services.gradle.org/distributions/gradle-8.9-bin.zip -o /tmp/gradle.zip
+          sudo unzip -q /tmp/gradle.zip -d /opt/gradle
+          echo "GRADLE_COMMAND=/opt/gradle/gradle-8.9/bin/gradle" >> "$GITHUB_ENV"
       - name: Install JS dependencies
         run: pnpm install --frozen-lockfile
       - name: Install Playwright Chromium (extension tests need an unbranded build)
         run: pnpm exec playwright install --with-deps chromium
       - name: Quality gate
+        # Windows/Android are compiled by the dedicated jobs below; re-running
+        # their Gradle builds here only duplicated work and turned a Maven
+        # Central 429 on the shared runner IP into a red Linux gate.
+        env:
+          IB_SKIP_PLATFORM_BUILDS: '1'
         run: xvfb-run -a node scripts/gate.mjs
       - name: Upload reports
         if: always()
@@ -69,7 +83,17 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-      - uses: android-actions/setup-android@v3
+      # Do not use android-actions/setup-android@v3: it unconditionally runs
+      # `sdkmanager tools`, a package that no longer exists in the SDK
+      # repository, so the action itself exits 1 before any of our steps run.
+      # The ubuntu-24.04 image ships the SDK with a usable cmdline-tools; point
+      # at it and let sdkmanager install exactly what this job needs.
+      - name: Use preinstalled Android SDK
+        run: |
+          SDK="${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          echo "$SDK/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: '1.89.0'
@@ -83,4 +107,7 @@ jobs:
       - name: Build native library and APKs
         run: |
           export GRADLE_COMMAND=/opt/gradle/gradle-8.9/bin/gradle
+          # Maven Central occasionally 5xxs a single artifact (jsr305 was the one
+          # that bit us); Gradle retries transient failures with these.
+          export GRADLE_OPTS="-Dorg.gradle.internal.repository.max.retries=8 -Dorg.gradle.internal.repository.initial.backoff=1000"
           node scripts/build-platforms.mjs

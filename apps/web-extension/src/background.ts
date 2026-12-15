@@ -149,6 +149,31 @@ function waitForNavigation(tabId: number, expectedUrl: string, timeoutMs = 20_00
   });
 }
 
+/** Capture the active tab as a PNG data URL.
+ *
+ * captureVisibleTab is the only screenshot API MV3 gives an extension, and it
+ * fails transiently while the tab is still being activated (especially under
+ * Xvfb, where there is no window manager). Both the visual-anchor enrichment
+ * and the approval evidence path need the same capture, so keep one retrying
+ * implementation instead of two copies that fail at different moments.
+ */
+async function captureVisiblePng(tabId: number): Promise<string> {
+  const tab = await chrome.tabs.get(tabId);
+  await chrome.tabs.update(tabId, { active: true });
+  let lastError: Error | null = null;
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, attempt === 0 ? 120 : 250));
+    try {
+      const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'png' });
+      if (dataUrl.startsWith('data:image/png;base64,')) return dataUrl;
+      lastError = new Error('captureVisibleTab returned no PNG');
+    } catch (error) {
+      lastError = error instanceof Error ? error : new Error(String(error));
+    }
+  }
+  throw lastError ?? new Error('captureVisibleTab returned no PNG');
+}
+
 class ExtensionDriver implements BrowserDriver {
   private readonly tabId: number;
   private readonly startedAt = performance.now();
@@ -176,10 +201,7 @@ class ExtensionDriver implements BrowserDriver {
     runtime.visuals_attempts = (runtime.visuals_attempts ?? 0) + 1;
     await saveRuntime({ visuals_attempts: runtime.visuals_attempts });
     try {
-      const tab = await chrome.tabs.get(this.tabId);
-      await chrome.tabs.update(this.tabId, { active: true });
-      await new Promise((resolve) => setTimeout(resolve, 120));
-      const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'png' });
+      const dataUrl = await captureVisiblePng(this.tabId);
       const base64 = dataUrl.slice(dataUrl.indexOf(',') + 1);
       const bytes = Uint8Array.from(atob(base64), (character) => character.charCodeAt(0));
       const bitmap = await createImageBitmap(new Blob([bytes], { type: 'image/png' }));
@@ -304,13 +326,7 @@ async function captureApprovalEvidence(
   runId: string,
   stepId: string,
 ): Promise<void> {
-  const tab = await chrome.tabs.get(tabId);
-  await chrome.tabs.update(tabId, { active: true });
-  await new Promise((resolve) => setTimeout(resolve, 120));
-  const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'png' });
-  if (!dataUrl.startsWith('data:image/png;base64,')) {
-    throw new Error('evidence capture returned no PNG');
-  }
+  const dataUrl = await captureVisiblePng(tabId);
   await chrome.storage.local.set({
     [`evidence:${runId}:${stepId}`]: {
       png: dataUrl,
