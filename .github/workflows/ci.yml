@@ -44,6 +44,11 @@ jobs:
       - name: Install Playwright Chromium (extension tests need an unbranded build)
         run: pnpm exec playwright install --with-deps chromium
       - name: Quality gate
+        # Windows/Android are compiled by the dedicated jobs below; re-running
+        # their Gradle builds here only duplicated work and turned a Maven
+        # Central 429 on the shared runner IP into a red Linux gate.
+        env:
+          IB_SKIP_PLATFORM_BUILDS: "1"
         run: xvfb-run -a node scripts/gate.mjs
       - name: Upload reports
         if: always()
