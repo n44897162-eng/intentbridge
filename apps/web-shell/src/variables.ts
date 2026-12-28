@@ -10,6 +10,10 @@ export interface CoercedVariables {
  * Unknown names are rejected so a typo cannot silently produce default-ish
  * behaviour; types are checked before the engine sees them.
  */
+function isPrimitiveInput(value: unknown): value is string | number | boolean {
+  return typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean';
+}
+
 export function coerceFlowVariables(flow: Flow, input: Record<string, unknown>): CoercedVariables {
   const errors: string[] = [];
   const variables: Record<string, unknown> = {};
@@ -19,14 +23,24 @@ export function coerceFlowVariables(flow: Flow, input: Record<string, unknown>):
   }
   for (const variable of flow.variables) {
     const raw = input[variable.name];
-    if (raw === undefined || raw === null || raw === '') {
+    const missing =
+      raw === undefined || raw === null || (typeof raw === 'string' && raw.trim() === '');
+    if (missing) {
       if (variable.required) errors.push(`missing required variable: ${variable.name}`);
       else if (variable.default !== undefined) variables[variable.name] = variable.default;
       continue;
     }
+    if (!isPrimitiveInput(raw)) {
+      errors.push(`variable ${variable.name} must be a string, number or boolean`);
+      continue;
+    }
     switch (variable.type) {
       case 'number': {
-        const value = typeof raw === 'number' ? raw : Number(String(raw));
+        if (typeof raw === 'boolean') {
+          errors.push(`variable ${variable.name} is not a number`);
+          break;
+        }
+        const value = typeof raw === 'number' ? raw : Number(raw.trim());
         if (!Number.isFinite(value)) {
           errors.push(`variable ${variable.name} is not a number`);
           break;
@@ -42,7 +56,7 @@ export function coerceFlowVariables(flow: Flow, input: Record<string, unknown>):
         break;
       }
       case 'date': {
-        const value = String(raw);
+        const value = String(raw).trim();
         if (Number.isNaN(Date.parse(value))) {
           errors.push(`variable ${variable.name} is not a date`);
           break;

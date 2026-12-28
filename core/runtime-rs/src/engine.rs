@@ -776,7 +776,6 @@ impl Engine {
                     .with_detail(json!({ "variable": variable.name })));
             }
         }
-        self.state = EngineState::Running;
         self.single_step = options.single_step;
         let start_index = if let Some(step_id) = &options.start_step_id {
             match flow.steps.iter().position(|step| &step.id == step_id) {
@@ -789,6 +788,7 @@ impl Engine {
         } else {
             0
         };
+        self.state = EngineState::Running;
         self.emit(
             "RunStarted",
             None,
@@ -1008,35 +1008,36 @@ impl Engine {
             );
             return self.fail_step(error);
         }
-        if step.action == Action::End {
-            let status = step
-                .params
-                .as_ref()
-                .and_then(|params| params.get("status"))
-                .and_then(Value::as_str)
-                .unwrap_or("success");
-            self.attempt_id = format!("{}-s{}-end", self.run_id_short(), index);
-            if status == "success" {
-                self.emit(
-                    "StepSucceeded",
-                    Some(step.id.clone()),
-                    Some(self.attempt_id.clone()),
-                    json!({ "action": "end" }),
-                );
-                return self.finish_succeeded();
-            }
-            let message = step
-                .params
-                .as_ref()
-                .and_then(|params| params.get("message"))
-                .and_then(Value::as_str)
-                .unwrap_or("flow ended with failure");
-            return self.finish_failed(err("POSTCONDITION_FAILED", message));
-        }
         if step.preconditions.is_empty() {
             return self.after_preconditions();
         }
         self.request_condition(Purpose::Pre, 0)
+    }
+
+    fn finish_end_step(&mut self, step: &Step) -> Result<StepOutput, BridgeError> {
+        let status = step
+            .params
+            .as_ref()
+            .and_then(|params| params.get("status"))
+            .and_then(Value::as_str)
+            .unwrap_or("success");
+        self.attempt_id = format!("{}-s{}-end", self.run_id_short(), self.step_index);
+        if status == "success" {
+            self.emit(
+                "StepSucceeded",
+                Some(step.id.clone()),
+                Some(self.attempt_id.clone()),
+                json!({ "action": "end" }),
+            );
+            return self.finish_succeeded();
+        }
+        let message = step
+            .params
+            .as_ref()
+            .and_then(|params| params.get("message"))
+            .and_then(Value::as_str)
+            .unwrap_or("flow ended with failure");
+        self.finish_failed(err("POSTCONDITION_FAILED", message))
     }
 
     fn run_id_short(&self) -> String {
@@ -1085,6 +1086,7 @@ impl Engine {
                     .ok_or_else(|| err("INVALID_IR", "compensate requires compensation_step_id"))?;
                 self.jump_to_compensation(target_id, None)
             }
+            Action::End => self.finish_end_step(&step),
             _ => {
                 if step.target.is_some() {
                     self.begin_resolve()
@@ -1700,7 +1702,9 @@ impl Engine {
             "failed" => {
                 let bridge = error
                     .unwrap_or_else(|| err("INTERNAL_ERROR", "action failed without an error"));
-                self.side_effect_pending = false;
+                if !step.action.is_mutating() {
+                    self.side_effect_pending = false;
+                }
                 return self.handle_action_failure(bridge);
             }
             "succeeded" => {
@@ -1940,9 +1944,16 @@ impl Engine {
                     }
                     self.complete_step_success()
                 }
-                Purpose::Wait | Purpose::Assert | Purpose::ScrollBoundary => {
-                    self.complete_step_success()
+                Purpose::ScrollBoundary => {
+                    let step = self.step()?;
+                    if step.postconditions.is_empty() {
+                        self.complete_step_success()
+                    } else {
+                        self.post_index = 0;
+                        self.request_condition(Purpose::Post, 0)
+                    }
                 }
+                Purpose::Wait | Purpose::Assert => self.complete_step_success(),
                 Purpose::Branch => self.branch_decision(true),
             }
         } else if self.now >= deadline {
@@ -2000,9 +2011,21 @@ impl Engine {
                 last_known,
             );
         }
+        self.attempt += 1;
         if self.attempt < self.max_attempts(&step) {
             let wake = self.now + self.backoff(self.attempt, self.config.retry_backoff_ms);
-            self.phase = Phase::Resolve;
+            let timeout = step
+                .timeout_ms
+                .or_else(|| {
+                    self.flow
+                        .as_ref()
+                        .and_then(|flow| flow.defaults.as_ref())
+                        .and_then(|defaults| defaults.timeout_ms)
+                })
+                .map(|value| value as f64)
+                .unwrap_or(self.config.default_timeout_ms);
+            self.step_deadline = wake + timeout;
+            self.phase = Phase::Post;
             self.pending = Pending::Timer { wake_at: wake };
             self.set_state(EngineState::WaitingCondition);
             return Ok(self.output(Directive::AwaitTimer {
@@ -2211,7 +2234,11 @@ impl Engine {
             "RunFinished",
             None,
             None,
-            json!({ "status": "failed", "error": error }),
+            json!({
+                "status": "failed",
+                "error": error,
+                "may_have_side_effects": self.side_effect_pending,
+            }),
         );
         self.pending = Pending::Finished;
         self.finished_output = true;
@@ -2594,17 +2621,25 @@ impl Engine {
         match self.pending.clone() {
             Pending::Timer { wake_at } => {
                 if self.now + 1e-6 >= wake_at {
-                    // A retry either re-resolves a target or re-performs a
-                    // targetless action (launch). Resolving without a target
-                    // would fail the run incorrectly.
-                    if self
-                        .step()
-                        .map(|step| step.target.is_some())
-                        .unwrap_or(false)
-                    {
-                        self.begin_resolve()
-                    } else {
-                        self.perform_action()
+                    if self.phase == Phase::Post {
+                        let index = self.post_index;
+                        return self.request_condition(Purpose::Post, index);
+                    }
+                    let step = self.step()?;
+                    match step.action {
+                        Action::Launch => self.perform_action(),
+                        Action::Wait => self.request_condition(Purpose::Wait, 0),
+                        Action::Assert => self.request_condition(Purpose::Assert, 0),
+                        Action::Branch => self.request_condition(Purpose::Branch, 0),
+                        Action::SetVariable | Action::Compensate => self.after_preconditions(),
+                        Action::End => self.begin_step(self.step_index),
+                        _ => {
+                            if step.target.is_some() {
+                                self.begin_resolve()
+                            } else {
+                                self.after_preconditions()
+                            }
+                        }
                     }
                 } else {
                     let step_id = self.step().ok().map(|step| step.id);
@@ -2713,7 +2748,14 @@ impl Engine {
                     }
                 }
                 "ActionAttempted" => {
-                    may_have_side_effects = true;
+                    let action = event
+                        .payload
+                        .get("action")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if matches!(action, "click" | "input" | "select" | "scroll" | "launch") {
+                        may_have_side_effects = true;
+                    }
                 }
                 "StepSucceeded" => {
                     if event
@@ -2721,7 +2763,16 @@ impl Engine {
                         .get("action")
                         .and_then(Value::as_str)
                         .map(|action| {
-                            matches!(action, "click" | "input" | "select" | "scroll" | "launch")
+                            matches!(
+                                action,
+                                "click"
+                                    | "input"
+                                    | "select"
+                                    | "scroll"
+                                    | "launch"
+                                    | "read-text"
+                                    | "activate"
+                            )
                         })
                         .unwrap_or(false)
                     {
@@ -2770,6 +2821,27 @@ impl Engine {
         self.attempted_writes = 0;
         self.confirmed_writes = 0;
         self.side_effect_pending = false;
+        self.compensation = None;
+        self.attempt_offset = 0;
+        self.recovery_step = None;
+        self.recovery_reason = None;
+        self.scroll_attempts = 0;
+        self.attempt = 0;
+        self.attempt_id.clear();
+        self.resolved = None;
+        self.manual_override = false;
+        self.last_error = None;
+        self.last_ranking.clear();
+        self.prepared_attempt = None;
+        self.approval_granted_for = None;
+        self.single_step = false;
+        self.step_index = 0;
+        self.steps_executed = 0;
+        self.branch_jumps = 0;
+        self.phase = Phase::Pre;
+        self.pre_index = 0;
+        self.post_index = 0;
+        self.step_deadline = 0.0;
     }
 }
 

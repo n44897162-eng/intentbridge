@@ -15,6 +15,8 @@ public sealed class UiaProvider : IDisposable
 {
     private const int MaxElements = 400;
     private readonly Dictionary<string, AutomationElement> _elements = new(StringComparer.Ordinal);
+    private readonly Dictionary<AutomationElement, string> _tokenCache = new();
+    private readonly Dictionary<AutomationElement, List<AutomationElement>> _childrenCache = new();
     private readonly object _gate = new();
     private long _lastStructureChange = Environment.TickCount64;
     private string _scope = string.Empty;
@@ -79,22 +81,42 @@ public sealed class UiaProvider : IDisposable
         }
     }
 
-    private static string Token(AutomationElement element)
+    private string Token(AutomationElement element)
     {
-        var type = element.Current.ControlType;
-        var automationId = SafeValue(() => element.Current.AutomationId);
-        var name = SafeValue(() => element.Current.Name);
-        var className = SafeValue(() => element.Current.ClassName);
-        if (!string.IsNullOrEmpty(automationId)) return $"{ShortControlType(type).ToLowerInvariant()}#{Slug(automationId)}";
-        if (!string.IsNullOrEmpty(className)) return $"{ShortControlType(type).ToLowerInvariant()}.{Slug(className)}";
-        if (!string.IsNullOrEmpty(name)) return $"{ShortControlType(type).ToLowerInvariant()}[{Slug(name)}]";
-        var parent = TreeWalker.RawViewWalker.GetParent(element);
-        if (parent is not null)
+        if (_tokenCache.TryGetValue(element, out var cached)) return cached;
+        string token;
+        try
         {
-            var siblings = Siblings(element);
-            if (siblings.Count > 1) return $"{ShortControlType(type).ToLowerInvariant()}:nth-of-type({siblings.IndexOf(element) + 1})";
+            var type = element.Current.ControlType;
+            var automationId = SafeValue(() => element.Current.AutomationId);
+            var name = SafeValue(() => element.Current.Name);
+            var className = SafeValue(() => element.Current.ClassName);
+            if (!string.IsNullOrEmpty(automationId)) token = $"{ShortControlType(type).ToLowerInvariant()}#{Slug(automationId)}";
+            else if (!string.IsNullOrEmpty(className)) token = $"{ShortControlType(type).ToLowerInvariant()}.{Slug(className)}";
+            else if (!string.IsNullOrEmpty(name)) token = $"{ShortControlType(type).ToLowerInvariant()}[{Slug(name)}]";
+            else
+            {
+                var parent = TreeWalker.RawViewWalker.GetParent(element);
+                if (parent is not null)
+                {
+                    var siblings = Siblings(element);
+                    token = siblings.Count > 1
+                        ? $"{ShortControlType(type).ToLowerInvariant()}:nth-of-type({siblings.IndexOf(element) + 1})"
+                        : ShortControlType(type).ToLowerInvariant();
+                }
+                else
+                {
+                    token = ShortControlType(type).ToLowerInvariant();
+                }
+            }
         }
-        return ShortControlType(type).ToLowerInvariant();
+        catch
+        {
+            token = "generic";
+        }
+        if (_tokenCache.Count >= MaxElements * 4) _tokenCache.Clear();
+        _tokenCache[element] = token;
+        return token;
     }
 
     private static string Slug(string value)
@@ -107,21 +129,39 @@ public sealed class UiaProvider : IDisposable
         return builder.ToString().Trim('-').ToLowerInvariant();
     }
 
-    private static List<AutomationElement> Siblings(AutomationElement element)
+    private List<AutomationElement> ChildrenOf(AutomationElement parent)
     {
-        var siblings = new List<AutomationElement>();
-        var parent = TreeWalker.RawViewWalker.GetParent(element);
-        if (parent is null) return siblings;
-        var child = TreeWalker.RawViewWalker.GetFirstChild(parent);
-        while (child is not null)
+        if (_childrenCache.TryGetValue(parent, out var cached)) return cached;
+        var children = new List<AutomationElement>();
+        try
         {
-            if (child.Current.ControlType == element.Current.ControlType) siblings.Add(child);
-            child = TreeWalker.RawViewWalker.GetNextSibling(child);
+            var child = TreeWalker.RawViewWalker.GetFirstChild(parent);
+            while (child is not null)
+            {
+                children.Add(child);
+                child = TreeWalker.RawViewWalker.GetNextSibling(child);
+            }
         }
-        return siblings;
+        catch
+        {
+            /* element became unavailable mid-walk */
+        }
+        if (_childrenCache.Count >= MaxElements) _childrenCache.Clear();
+        _childrenCache[parent] = children;
+        return children;
     }
 
-    private static List<string> PathOf(AutomationElement element)
+    private List<AutomationElement> Siblings(AutomationElement element)
+    {
+        var parent = TreeWalker.RawViewWalker.GetParent(element);
+        if (parent is null) return new List<AutomationElement>();
+        var controlType = element.Current.ControlType;
+        return ChildrenOf(parent)
+            .Where(child => child.Current.ControlType == controlType)
+            .ToList();
+    }
+
+    private List<string> PathOf(AutomationElement element)
     {
         var tokens = new List<string>();
         var current = TreeWalker.RawViewWalker.GetParent(element);
@@ -179,7 +219,7 @@ public sealed class UiaProvider : IDisposable
         var norm = NormalizedRect(element, window);
         var siblings = Siblings(element);
         var dpi = Native.GetDpiForWindow((IntPtr)element.Current.NativeWindowHandle);
-        _elements[candidateId] = element;
+        RememberElement(candidateId, element);
         return new JsonObject
         {
             ["candidate_id"] = candidateId,
@@ -259,10 +299,22 @@ public sealed class UiaProvider : IDisposable
         }
     }
 
+    private void RememberElement(string candidateId, AutomationElement element)
+    {
+        if (_elements.Count >= MaxElements && !_elements.ContainsKey(candidateId))
+        {
+            _elements.Clear();
+        }
+        _elements[candidateId] = element;
+    }
+
     public JsonObject Snapshot()
     {
         lock (_gate)
         {
+            _elements.Clear();
+            _tokenCache.Clear();
+            _childrenCache.Clear();
             var window = TargetWindow();
             if (window is null)
             {
@@ -281,8 +333,20 @@ public sealed class UiaProvider : IDisposable
                 visited++;
                 try
                 {
-                    var candidate = DescribeElement(current, windowRect);
-                    if (candidate["visible"]?.GetValue<bool>() == true) candidates.Add(candidate);
+                    var visible = false;
+                    try
+                    {
+                        visible = !current.Current.IsOffscreen;
+                    }
+                    catch
+                    {
+                        visible = false;
+                    }
+                    if (visible)
+                    {
+                        var candidate = DescribeElement(current, windowRect);
+                        if (candidate["visible"]?.GetValue<bool>() == true) candidates.Add(candidate);
+                    }
                     var child = walker.GetFirstChild(current);
                     var children = new List<AutomationElement>();
                     while (child is not null && children.Count < 200)
@@ -475,6 +539,8 @@ public sealed class UiaProvider : IDisposable
     {
         lock (_gate)
         {
+            _tokenCache.Clear();
+            _childrenCache.Clear();
             var window = TargetWindow();
             if (window is null) return new JsonObject();
             RefreshScope(window);
@@ -490,6 +556,12 @@ public sealed class UiaProvider : IDisposable
     public void Dispose()
     {
         Automation.RemoveAllEventHandlers();
+        lock (_gate)
+        {
+            _elements.Clear();
+            _tokenCache.Clear();
+            _childrenCache.Clear();
+        }
     }
 
     private static class Native

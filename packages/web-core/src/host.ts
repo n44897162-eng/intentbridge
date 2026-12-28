@@ -129,6 +129,36 @@ function percentile(values: number[], ratio: number): number {
 
 const SECRET_REF = /^secret:\/\/[a-z][a-z0-9._-]{0,63}$/;
 
+/** Returns a human-readable violation when a launch escapes the flow scope. */
+export function launchScopeViolation(flow: Flow, params: Record<string, unknown>): string | null {
+  const appId = params.app_id;
+  if (flow.app_scope.kind === 'web-origin') {
+    const scope = flow.app_scope.value.trim().replace(/\/+$/, '').toLowerCase();
+    if (typeof appId !== 'string' || appId.trim().replace(/\/+$/, '').toLowerCase() !== scope) {
+      return 'launch app_id does not match the flow app scope';
+    }
+    if (params.url !== undefined) {
+      if (typeof params.url !== 'string') return 'launch URL is invalid';
+      try {
+        const parsed = new URL(params.url);
+        if (parsed.origin.toLowerCase() !== scope) {
+          return 'launch URL origin does not match the flow app scope';
+        }
+      } catch {
+        return 'launch URL is invalid';
+      }
+    }
+    return null;
+  }
+  const expected = flow.app_scope.value;
+  if (typeof appId !== 'string' || appId.length === 0) return 'launch app_id is missing';
+  const matches =
+    flow.platform === 'windows'
+      ? appId.toLowerCase() === expected.toLowerCase()
+      : appId === expected;
+  return matches ? null : 'launch app_id does not match the flow app scope';
+}
+
 function stripFramePath<T extends { frame_path?: unknown }>(candidate: T): Omit<T, 'frame_path'> {
   const { frame_path: _ignored, ...rest } = candidate;
   return rest;
@@ -366,6 +396,20 @@ export async function runFlow(options: {
               error: { code: 'SECRET_NOT_FOUND', message: 'secret alias could not be resolved' },
             });
             break;
+          }
+          if (output.action === 'launch') {
+            const violation = launchScopeViolation(flow, params);
+            if (violation) {
+              response = timedSubmit(engine, plannerSamples, {
+                kind: 'ActionDone',
+                now_mono_ms: now,
+                step_id: output.step_id,
+                attempt_id: output.attempt_id,
+                outcome: 'failed',
+                error: { code: 'UNSAFE_FLOW', message: violation },
+              });
+              break;
+            }
           }
           const resolvedCandidate = output.resolved
             ? snapshot.candidates.find(

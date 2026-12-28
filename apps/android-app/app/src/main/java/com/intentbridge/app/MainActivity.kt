@@ -30,7 +30,6 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         repository = FlowRepository(this)
         if (Build.VERSION.SDK_INT >= 33) requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 7)
-        if (intent.getBooleanExtra("stop_recording", false)) stopRecording()
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -85,6 +84,19 @@ class MainActivity : AppCompatActivity() {
         root.addView(flows, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         setContentView(ScrollView(this).apply { addView(root) })
         refreshFlows()
+        if (intent.getBooleanExtra("stop_recording", false)) {
+            intent.removeExtra("stop_recording")
+            stopRecording()
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.getBooleanExtra("stop_recording", false)) {
+            intent.removeExtra("stop_recording")
+            stopRecording()
+        }
     }
 
     override fun onResume() {

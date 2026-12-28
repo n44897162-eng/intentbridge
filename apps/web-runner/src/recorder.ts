@@ -6,14 +6,47 @@ import {
   installRecorderInPage,
   stopRecorderInPage,
   type BuildOptions,
+  type RecorderState,
   type Recording,
   type SnapshotResult,
 } from '@intentbridge/web-core';
 
+const hostStores = new WeakMap<Page, { state: RecorderState | null }>();
+const exposedPages = new WeakSet<Page>();
+
+function hostStoreFor(page: Page): { state: RecorderState | null } {
+  let store = hostStores.get(page);
+  if (!store) {
+    store = { state: null };
+    hostStores.set(page, store);
+  }
+  return store;
+}
+
 export async function preparePage(page: Page): Promise<void> {
+  const store = hostStoreFor(page);
+  if (!exposedPages.has(page)) {
+    exposedPages.add(page);
+    await page.exposeFunction(
+      '__ibHostRecorder',
+      async (message: { op?: string; state?: RecorderState }) => {
+        if (message?.op === 'save' && message.state) {
+          store.state = message.state;
+          return { ok: true };
+        }
+        if (message?.op === 'load') return { ok: true, state: store.state };
+        if (message?.op === 'reset' || message?.op === 'clear') {
+          store.state = null;
+          return { ok: true };
+        }
+        return { ok: false };
+      },
+    );
+  }
   // addInitScript serialises the function, so a second function reference would
-  // be lost. Inline both so a navigated document can restore the recorder state.
-  const init = `(${installHelpersInPage.toString()})();\n(function(){try{if(window.sessionStorage.getItem('__ibRecorderState')){(${installRecorderInPage.toString()})();}}catch(e){}})();`;
+  // be lost. Inline both so a navigated document can restore recorder state
+  // from the isolated host bridge instead of page-writable sessionStorage.
+  const init = `(${installHelpersInPage.toString()})();\n(function(){try{(${installRecorderInPage.toString()})({restoreOnly:true});}catch(e){}})();`;
   await page.addInitScript({ content: init });
   try {
     await page.evaluate(installHelpersInPage);
@@ -41,7 +74,16 @@ export async function startRecording(page: Page): Promise<RecordingSession> {
 }
 
 export async function stopRecording(page: Page): Promise<Recording> {
-  return (await page.evaluate(stopRecorderInPage)) as Recording;
+  const recording = (await page.evaluate(stopRecorderInPage)) as Recording;
+  try {
+    await page.evaluate(() => {
+      const host = (window as unknown as Record<string, any>).__ibHostRecorder;
+      return typeof host === 'function' ? host({ op: 'clear' }) : undefined;
+    });
+  } catch {
+    /* host bridge may be unavailable after navigation */
+  }
+  return recording;
 }
 
 export async function recordFlow(

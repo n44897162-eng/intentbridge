@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
@@ -31,6 +31,17 @@ describe('database backup and restore', () => {
     db = AppDatabase.open(dataDir);
     expect(db.listFlows().map((flow) => flow.id)).toEqual([first.flow_id]);
     expect(db.getFlow(first.flow_id)?.flow.name).toBe(first.name);
+    db.close();
+  });
+
+  it('rejects backup paths in sibling directories sharing a prefix', () => {
+    const db = AppDatabase.open(dataDir);
+    const backup = db.backup('sibling-check');
+    const siblingDir = join(dataDir, 'backups-other');
+    mkdirSync(siblingDir, { recursive: true });
+    const sibling = join(siblingDir, 'copy.sqlite');
+    copyFileSync(backup, sibling);
+    expect(() => db.restoreFrom(sibling)).toThrow(/outside the backups directory/);
     db.close();
   });
 });

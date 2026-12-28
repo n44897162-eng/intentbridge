@@ -376,44 +376,100 @@ export function validateFlow(value: unknown, options: ValidateOptions = {}): Val
         );
       }
     }
-    if (step.action === 'launch' && flow.platform === 'web') {
-      const url = (step.params as { url?: string } | undefined)?.url;
-      if (url) {
-        try {
-          const launched = new URL(url);
-          if (launched.origin !== flow.app_scope.value) {
-            errors.push(
-              diag(
-                'error',
-                'UNSAFE_FLOW',
-                'step.launch-origin-mismatch',
-                `${base}/params/url`,
-                'launch URL origin must equal app_scope.value',
-              ),
-            );
-          }
-        } catch {
+    if (step.action === 'launch') {
+      const launchParams = (step.params ?? {}) as { app_id?: unknown; url?: unknown };
+      const scopeValue = flow.app_scope.value;
+      const normalizedScope = scopeValue.trim().replace(/\/+$/, '').toLowerCase();
+      if (flow.platform === 'web') {
+        if (typeof launchParams.app_id !== 'string' || launchParams.app_id.length === 0) {
           errors.push(
             diag(
               'error',
               'INVALID_IR',
-              'step.launch-url',
-              `${base}/params/url`,
-              'invalid launch URL',
+              'step.launch-app-id',
+              `${base}/params/app_id`,
+              'web launch requires app_id equal to app_scope.value',
+            ),
+          );
+        } else if (
+          launchParams.app_id.trim().replace(/\/+$/, '').toLowerCase() !== normalizedScope
+        ) {
+          errors.push(
+            diag(
+              'error',
+              'UNSAFE_FLOW',
+              'step.launch-app-id-mismatch',
+              `${base}/params/app_id`,
+              'launch app_id must equal app_scope.value',
             ),
           );
         }
-      }
-      if (!permissions.has('navigate') && !permissions.has('launch')) {
-        warnings.push(
-          diag(
-            'warning',
-            'INVALID_IR',
-            'step.launch-permission',
-            `${base}/params`,
-            'web launch usually needs the navigate permission',
-          ),
-        );
+        if (launchParams.url !== undefined) {
+          if (typeof launchParams.url !== 'string') {
+            errors.push(
+              diag(
+                'error',
+                'INVALID_IR',
+                'step.launch-url',
+                `${base}/params/url`,
+                'invalid launch URL',
+              ),
+            );
+          } else {
+            try {
+              const launched = new URL(launchParams.url);
+              if (launched.origin.toLowerCase() !== normalizedScope) {
+                errors.push(
+                  diag(
+                    'error',
+                    'UNSAFE_FLOW',
+                    'step.launch-origin-mismatch',
+                    `${base}/params/url`,
+                    'launch URL origin must equal app_scope.value',
+                  ),
+                );
+              }
+            } catch {
+              errors.push(
+                diag(
+                  'error',
+                  'INVALID_IR',
+                  'step.launch-url',
+                  `${base}/params/url`,
+                  'invalid launch URL',
+                ),
+              );
+            }
+          }
+        }
+        if (!permissions.has('navigate') && !permissions.has('launch')) {
+          warnings.push(
+            diag(
+              'warning',
+              'INVALID_IR',
+              'step.launch-permission',
+              `${base}/params`,
+              'web launch usually needs the navigate permission',
+            ),
+          );
+        }
+      } else {
+        const appId = typeof launchParams.app_id === 'string' ? launchParams.app_id : '';
+        const matches =
+          flow.platform === 'windows'
+            ? appId.toLowerCase() === scopeValue.toLowerCase()
+            : appId === scopeValue;
+        if (!matches) {
+          errors.push(
+            diag(
+              'error',
+              'UNSAFE_FLOW',
+              'step.launch-app-id-mismatch',
+              `${base}/params/app_id`,
+              'launch app_id must equal app_scope.value',
+            ),
+          );
+        }
       }
     }
 
@@ -499,11 +555,9 @@ export function validateFlow(value: unknown, options: ValidateOptions = {}): Val
         ),
       );
     }
-    if (
-      (looksSensitive || inputHasSecretRef) &&
-      capture !== 'none' &&
-      (step.evidence_policy?.mask_selectors?.length ?? 0) === 0
-    ) {
+    const maskSelectors =
+      step.evidence_policy?.mask_selectors ?? flow.defaults?.evidence_policy?.mask_selectors ?? [];
+    if ((looksSensitive || inputHasSecretRef) && capture !== 'none' && maskSelectors.length === 0) {
       warnings.push(
         diag(
           'warning',
@@ -514,7 +568,9 @@ export function validateFlow(value: unknown, options: ValidateOptions = {}): Val
         ),
       );
     }
-    if ((step.evidence_policy?.retention_days ?? 7) > 30) {
+    const retentionDays =
+      step.evidence_policy?.retention_days ?? flow.defaults?.evidence_policy?.retention_days ?? 7;
+    if (retentionDays > 30) {
       warnings.push(
         diag(
           'warning',

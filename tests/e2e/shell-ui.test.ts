@@ -121,7 +121,6 @@ describe('management UI end-to-end', () => {
     expect(imported.status).toBe(201);
     const start = await call('POST', `/api/flows/${flow.flow_id}/runs`, {
       variables: { keyword: '报告' },
-      auto_approve: false,
       trigger: 'trial',
     });
     expect(start.status).toBe(202);

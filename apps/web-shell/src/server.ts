@@ -11,7 +11,7 @@ import { createReadStream, existsSync, realpathSync, statSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { dirname, extname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { timingSafeEqualString, redact } from '@intentbridge/protocol';
+import { collectSecretRefs, timingSafeEqualString, redact } from '@intentbridge/protocol';
 import {
   canonicalJson,
   hashJson,
@@ -24,6 +24,7 @@ import {
 import { buildFlowFromRecording, type Recording } from '@intentbridge/web-core';
 import { assertLoopback, createSessionToken } from '@intentbridge/protocol';
 import { AppDatabase } from './db.js';
+import { isPathInside } from './paths.js';
 import { LocalSecretStore } from './secrets.js';
 import { coerceFlowVariables } from './variables.js';
 import { RunManager, defaultSettings, type ShellSettings } from './runs.js';
@@ -103,6 +104,45 @@ async function readBody(req: IncomingMessage, limit = 2 * 1024 * 1024): Promise<
   } catch {
     throw new HttpError(400, 'INVALID_JSON', 'request body must be JSON');
   }
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+async function readObjectBody(
+  req: IncomingMessage,
+  limit = 2 * 1024 * 1024,
+): Promise<Record<string, unknown>> {
+  const body = await readBody(req, limit);
+  if (!isPlainObject(body)) {
+    throw new HttpError(400, 'INVALID_BODY', 'request body must be a JSON object');
+  }
+  return body;
+}
+
+function sendFile(res: ServerResponse, filePath: string, headers: Record<string, string>): void {
+  const stream = createReadStream(filePath);
+  let started = false;
+  stream.once('open', () => {
+    started = true;
+    res.writeHead(200, headers);
+    stream.pipe(res);
+  });
+  stream.once('error', (error) => {
+    if (!started && !res.headersSent) {
+      json(res, 500, {
+        error: {
+          code: 'FILE_READ_FAILED',
+          message: String((error as Error).message ?? error),
+        },
+      });
+    } else {
+      res.destroy();
+    }
+  });
+  res.once('error', () => stream.destroy());
+  res.once('close', () => stream.destroy());
 }
 
 function validateSettings(input: Record<string, unknown>): Record<string, unknown> {
@@ -254,20 +294,18 @@ export async function createApp(options: AppOptions = {}): Promise<AppInstance> 
       return true;
     }
     if (segments[1] === 'flows' && segments[2] === 'import' && method === 'POST') {
-      const body = (await readBody(req)) as {
-        document?: unknown;
-        passphrase?: string;
-        new_id?: boolean;
-      };
+      const body = await readObjectBody(req);
       if (!body.document) throw new HttpError(400, 'INVALID_BODY', 'document is required');
-      const flow = importFlow(body.document, body.passphrase, body.new_id === true);
+      const passphrase = typeof body.passphrase === 'string' ? body.passphrase : undefined;
+      const flow = importFlow(body.document, passphrase, body.new_id === true);
       json(res, 201, { flow, revision: 1, hash: hashJson(flow) });
       return true;
     }
     if (segments[1] === 'flows' && segments.length === 2 && method === 'POST') {
-      const body = (await readBody(req)) as { document?: unknown; passphrase?: string };
+      const body = await readObjectBody(req);
       if (!body.document) throw new HttpError(400, 'INVALID_BODY', 'document is required');
-      const flow = importFlow(body.document, body.passphrase, false);
+      const passphrase = typeof body.passphrase === 'string' ? body.passphrase : undefined;
+      const flow = importFlow(body.document, passphrase, false);
       json(res, 201, { flow, revision: 1, hash: hashJson(flow) });
       return true;
     }
@@ -287,16 +325,12 @@ export async function createApp(options: AppOptions = {}): Promise<AppInstance> 
         return true;
       }
       if (method === 'PUT') {
-        const body = (await readBody(req)) as {
-          flow?: Flow;
-          created_by?: string;
-          base_revision?: number;
-        };
-        if (!body.flow || typeof body.flow !== 'object')
-          throw new HttpError(400, 'INVALID_BODY', 'flow is required');
-        if (body.flow.flow_id !== flowId)
+        const body = await readObjectBody(req);
+        if (!isPlainObject(body.flow)) throw new HttpError(400, 'INVALID_BODY', 'flow is required');
+        const flow = body.flow as unknown as Flow;
+        if (flow.flow_id !== flowId)
           throw new HttpError(409, 'FLOW_ID_MISMATCH', 'flow_id mismatch');
-        const validation = validateFlow(body.flow);
+        const validation = validateFlow(flow);
         if (!validation.ok)
           throw new HttpError(
             422,
@@ -304,17 +338,18 @@ export async function createApp(options: AppOptions = {}): Promise<AppInstance> 
             'flow validation failed',
             validationPayload(validation),
           );
+        const createdBy = typeof body.created_by === 'string' ? body.created_by : 'shell';
         let saved: { revision: number; hash: string };
         try {
           saved = db.saveFlow(
-            body.flow,
-            body.created_by ?? 'shell',
+            flow,
+            createdBy,
             typeof body.base_revision === 'number' ? body.base_revision : undefined,
           );
         } catch (error) {
           if (String((error as Error).message).includes('REVISION_CONFLICT')) {
             throw new HttpError(409, 'REVISION_CONFLICT', 'the flow changed since it was loaded', {
-              current_revision: db.getFlow(body.flow.flow_id)?.revision ?? null,
+              current_revision: db.getFlow(flow.flow_id)?.revision ?? null,
             });
           }
           throw error;
@@ -362,10 +397,23 @@ export async function createApp(options: AppOptions = {}): Promise<AppInstance> 
     }
     if (segments[1] === 'flows' && segments[3] === 'export' && method === 'GET') {
       const record = currentFlow(segments[2] as string);
+      const secretRefs = collectSecretRefs(
+        record.flow as unknown as import('@intentbridge/protocol').JsonValue,
+      );
+      const confirmPlain = url.searchParams.get('confirm_plain') === 'true';
+      if (secretRefs.size > 0 && !confirmPlain) {
+        throw new HttpError(
+          409,
+          'ENCRYPTION_REQUIRED',
+          'flow contains secret:// references; use encrypted export or pass confirm_plain=true',
+          { secret_refs: [...secretRefs] },
+        );
+      }
       res.writeHead(200, {
         'content-type': 'application/json; charset=utf-8',
         'content-disposition': `attachment; filename="${record.flow.flow_id}.json"`,
         'cache-control': 'no-store',
+        ...(secretRefs.size > 0 ? { 'x-ib-warning': 'flow-contains-secret-references' } : {}),
       });
       res.end(JSON.stringify(record.flow, null, 2));
       return true;
@@ -377,7 +425,7 @@ export async function createApp(options: AppOptions = {}): Promise<AppInstance> 
       method === 'POST'
     ) {
       const record = currentFlow(segments[2] as string);
-      const body = (await readBody(req)) as { passphrase?: string };
+      const body = await readObjectBody(req);
       if (typeof body.passphrase !== 'string' || body.passphrase.length < 8) {
         throw new HttpError(
           422,
@@ -402,14 +450,23 @@ export async function createApp(options: AppOptions = {}): Promise<AppInstance> 
         return true;
       }
       if (method === 'POST') {
-        const body = (await readBody(req)) as {
-          variables?: Record<string, unknown>;
-          trigger?: string;
-          auto_approve?: boolean;
-          pick?: 'first' | 'none';
-          start_step_id?: string;
-          single_step?: boolean;
-        };
+        const body = await readObjectBody(req);
+        if (
+          body.auto_approve !== undefined ||
+          body.pick !== undefined ||
+          body.autoApprove !== undefined ||
+          body.pickFirst !== undefined
+        ) {
+          throw new HttpError(
+            400,
+            'INVALID_BODY',
+            'auto_approve/pick are not accepted; approvals and disambiguation require a human decision',
+          );
+        }
+        if (body.variables !== undefined && !isPlainObject(body.variables)) {
+          throw new HttpError(400, 'INVALID_BODY', 'variables must be an object');
+        }
+        const variables = (body.variables as Record<string, unknown> | undefined) ?? {};
         const execution = validateFlowForExecution(record.flow);
         if (!execution.ok) {
           throw new HttpError(
@@ -419,20 +476,23 @@ export async function createApp(options: AppOptions = {}): Promise<AppInstance> 
             validationPayload(execution),
           );
         }
-        const coerced = coerceFlowVariables(record.flow, body.variables ?? {});
+        const coerced = coerceFlowVariables(record.flow, variables);
         if (coerced.errors.length > 0) {
           throw new HttpError(422, 'INVALID_VARIABLES', 'run variables are invalid', {
             errors: coerced.errors,
           });
         }
+        const trigger = typeof body.trigger === 'string' ? body.trigger : 'manual';
+        const startStepId =
+          typeof body.start_step_id === 'string' && body.start_step_id.length > 0
+            ? body.start_step_id
+            : undefined;
         let runId: string;
         try {
           runId = runs.start(record.flow, {
             variables: coerced.variables,
-            trigger: body.trigger ?? 'manual',
-            autoApprove: body.auto_approve === true,
-            pickFirst: body.pick === 'first',
-            ...(body.start_step_id ? { startStepId: body.start_step_id } : {}),
+            trigger,
+            ...(startStepId ? { startStepId } : {}),
             singleStep: body.single_step === true,
           });
         } catch (error) {
@@ -469,8 +529,13 @@ export async function createApp(options: AppOptions = {}): Promise<AppInstance> 
     }
     if (segments[1] === 'runs' && segments[3] === 'decision' && method === 'POST') {
       const runId = segments[2] as string;
-      const body = (await readBody(req)) as { kind?: string; value?: unknown };
-      if (!body.kind) throw new HttpError(400, 'INVALID_BODY', 'kind is required');
+      const body = await readObjectBody(req);
+      if (typeof body.kind !== 'string' || body.kind.length === 0) {
+        throw new HttpError(400, 'INVALID_BODY', 'kind is required');
+      }
+      if (!['approval', 'disambiguation', 'outcome', 'recovery'].includes(body.kind)) {
+        throw new HttpError(400, 'INVALID_BODY', 'unknown decision kind');
+      }
       const applied = runs.decide(runId, body.kind as never, body.value);
       json(res, applied ? 200 : 409, { applied });
       return true;
@@ -518,21 +583,32 @@ export async function createApp(options: AppOptions = {}): Promise<AppInstance> 
       if (!record) throw new HttpError(404, 'EVIDENCE_NOT_FOUND', 'evidence not found');
       const evidenceRoot = realpathSync(resolve(dataDir, 'evidence'));
       const filePath = resolve(record.path);
-      if (!filePath.startsWith(evidenceRoot + '/')) {
+      if (!isPathInside(evidenceRoot, filePath)) {
         throw new HttpError(403, 'FORBIDDEN', 'evidence path escapes the data directory');
       }
       if (!existsSync(filePath))
         throw new HttpError(404, 'EVIDENCE_NOT_FOUND', 'evidence file is gone');
-      if (!realpathSync(filePath).startsWith(evidenceRoot + '/')) {
+      let realFile: string;
+      try {
+        realFile = realpathSync(filePath);
+      } catch {
+        throw new HttpError(404, 'EVIDENCE_NOT_FOUND', 'evidence file is gone');
+      }
+      if (!isPathInside(evidenceRoot, realFile)) {
         throw new HttpError(403, 'FORBIDDEN', 'evidence symlink escapes the data directory');
       }
-      res.writeHead(200, {
+      let size: number;
+      try {
+        size = statSync(filePath).size;
+      } catch {
+        throw new HttpError(404, 'EVIDENCE_NOT_FOUND', 'evidence file is gone');
+      }
+      sendFile(res, filePath, {
         'content-type': 'image/png',
-        'content-length': statSync(filePath).size,
+        'content-length': String(size),
         'cache-control': 'no-store',
         'x-content-type-options': 'nosniff',
       });
-      createReadStream(filePath).pipe(res);
       return true;
     }
     // ---------------------------------------------------------- settings
@@ -546,7 +622,7 @@ export async function createApp(options: AppOptions = {}): Promise<AppInstance> 
         return true;
       }
       if (method === 'PUT') {
-        const body = (await readBody(req)) as Record<string, unknown>;
+        const body = await readObjectBody(req);
         const values = validateSettings(body);
         for (const [key, value] of Object.entries(values)) db.setSetting(key, value);
         json(res, 200, { settings: runs.settings() });
@@ -561,7 +637,7 @@ export async function createApp(options: AppOptions = {}): Promise<AppInstance> 
       }
       if (segments.length === 3 && method === 'PUT') {
         const alias = segments[2] as string;
-        const body = (await readBody(req)) as { value?: string };
+        const body = await readObjectBody(req);
         if (typeof body.value !== 'string')
           throw new HttpError(400, 'INVALID_BODY', 'value is required');
         try {
@@ -596,7 +672,7 @@ export async function createApp(options: AppOptions = {}): Promise<AppInstance> 
         return true;
       }
       if (segments.length === 4 && segments[3] === 'events' && method === 'POST') {
-        const body = (await readBody(req)) as { events?: unknown[] };
+        const body = await readObjectBody(req);
         if (!Array.isArray(body.events))
           throw new HttpError(400, 'INVALID_BODY', 'events must be an array');
         db.appendRecordingEvents(segments[2] as string, body.events.slice(0, 500));
@@ -607,7 +683,8 @@ export async function createApp(options: AppOptions = {}): Promise<AppInstance> 
         const recordingId = segments[2] as string;
         const recording = db.getRecording(recordingId);
         if (!recording) throw new HttpError(404, 'RECORDING_NOT_FOUND', 'recording not found');
-        const body = (await readBody(req)) as { name?: string };
+        const body = await readObjectBody(req);
+        const name = typeof body.name === 'string' ? body.name : '录制的 Web 流程';
         let built: ReturnType<typeof buildFlowFromRecording>;
         try {
           built = buildFlowFromRecording(
@@ -617,7 +694,7 @@ export async function createApp(options: AppOptions = {}): Promise<AppInstance> 
               started_at: Date.parse(recording.started_at),
               stopped_at: recording.finished_at ? Date.parse(recording.finished_at) : Date.now(),
             },
-            { name: body.name ?? '录制的 Web 流程' },
+            { name },
           );
         } catch (error) {
           throw new HttpError(422, 'EMPTY_RECORDING', String((error as Error).message));
@@ -696,7 +773,7 @@ export async function createApp(options: AppOptions = {}): Promise<AppInstance> 
     const normalized = pathname === '/' ? '/index.html' : pathname;
     if (!/^\/(index\.html|ui\.js|ui\.css|favicon\.ico)$/.test(normalized)) return false;
     const filePath = join(uiDir, normalized);
-    if (!filePath.startsWith(resolve(uiDir))) return false;
+    if (!isPathInside(uiDir, filePath)) return false;
     if (!existsSync(filePath)) {
       if (normalized === '/index.html') {
         text(
@@ -722,16 +799,28 @@ export async function createApp(options: AppOptions = {}): Promise<AppInstance> 
       'content-security-policy':
         "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
     };
-    res.writeHead(200, headers);
-    createReadStream(filePath).pipe(res);
+    sendFile(res, filePath, headers);
     return true;
   };
 
   const server = createServer((req, res) => {
     void (async () => {
-      const url = new URL(req.url ?? '/', `http://${req.headers.host ?? '127.0.0.1'}`);
-      const port = (server.address() as { port?: number } | null)?.port ?? 0;
       try {
+        const hostHeader = req.headers.host;
+        if (typeof hostHeader === 'string' && hostHeader.length > 0) {
+          try {
+            new URL(`http://${hostHeader}`);
+          } catch {
+            throw new HttpError(400, 'INVALID_HOST', 'malformed Host header');
+          }
+        }
+        let url: URL;
+        try {
+          url = new URL(req.url ?? '/', 'http://127.0.0.1');
+        } catch {
+          throw new HttpError(400, 'INVALID_URL', 'malformed request URL');
+        }
+        const port = (server.address() as { port?: number } | null)?.port ?? 0;
         if (req.method === 'OPTIONS') {
           res.writeHead(204);
           res.end();

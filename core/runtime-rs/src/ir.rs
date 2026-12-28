@@ -5,6 +5,7 @@
 //! boundary so a compromised or stale producer cannot bypass safety.
 
 use ib_anchor::Target;
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -396,7 +397,7 @@ fn is_android_package(value: &str) -> bool {
         && parts.iter().all(|part| {
             let mut chars = part.chars();
             match chars.next() {
-                Some(first) if first.is_ascii_alphabetic() || first == '_' => {
+                Some(first) if first.is_ascii_alphabetic() => {
                     chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
                 }
                 _ => false,
@@ -404,37 +405,135 @@ fn is_android_package(value: &str) -> bool {
         })
 }
 
-pub fn parse_origin(url: &str) -> Option<String> {
+fn parse_origin_parts(url: &str) -> Option<(String, String)> {
     let scheme_end = url.find("://")?;
-    let scheme = &url[..scheme_end];
+    let scheme = url[..scheme_end].to_ascii_lowercase();
     if scheme != "http" && scheme != "https" {
         return None;
     }
     let rest = &url[scheme_end + 3..];
-    if rest.is_empty() {
+    if rest.is_empty() || rest.contains('\\') {
+        return None;
+    }
+    if rest.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return None;
     }
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let host = &rest[..end];
-    if host.is_empty() || host.contains('@') {
+    let authority = &rest[..end];
+    if authority.is_empty() || authority.contains('@') {
         return None;
     }
-    Some(format!("{}://{}", scheme, host).to_lowercase())
+    let (host, port) = if let Some(stripped) = authority.strip_prefix('[') {
+        let close = stripped.find(']')?;
+        let inner = &stripped[..close];
+        if inner.is_empty() {
+            return None;
+        }
+        let after = &stripped[close + 1..];
+        let port = if after.is_empty() {
+            None
+        } else if let Some(port_str) = after.strip_prefix(':') {
+            if port_str.is_empty() || !port_str.chars().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            Some(port_str.parse::<u16>().ok()?)
+        } else {
+            return None;
+        };
+        (format!("[{}]", inner.to_ascii_lowercase()), port)
+    } else {
+        let mut parts = authority.split(':');
+        let host = parts.next()?;
+        let port_str = parts.next();
+        if parts.next().is_some() {
+            return None;
+        }
+        if host.is_empty() || host.contains('[') || host.contains(']') {
+            return None;
+        }
+        if host
+            .chars()
+            .any(|c| !(c.is_ascii_alphanumeric() || c == '-' || c == '.' || c == '_'))
+        {
+            return None;
+        }
+        let port = match port_str {
+            None => None,
+            Some(value) => {
+                if value.is_empty() || !value.chars().all(|c| c.is_ascii_digit()) {
+                    return None;
+                }
+                Some(value.parse::<u16>().ok()?)
+            }
+        };
+        (host.to_ascii_lowercase(), port)
+    };
+    let default_port = if scheme == "http" { 80 } else { 443 };
+    let port_suffix = match port {
+        Some(port) if port != default_port => format!(":{port}"),
+        _ => String::new(),
+    };
+    let origin = format!("{}://{}{}", scheme, host, port_suffix);
+    Some((origin, host))
+}
+
+pub fn parse_origin(url: &str) -> Option<String> {
+    parse_origin_parts(url).map(|(origin, _)| origin)
+}
+
+fn is_bare_origin(url: &str) -> bool {
+    let Some(scheme_end) = url.find("://") else {
+        return false;
+    };
+    let rest = &url[scheme_end + 3..];
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let tail = &rest[end..];
+    matches!(tail, "" | "/" | "?" | "#" | "/?" | "/#")
+}
+
+fn origin_host(origin: &str) -> Option<String> {
+    let scheme_end = origin.find("://")?;
+    let authority = &origin[scheme_end + 3..];
+    if let Some(stripped) = authority.strip_prefix('[') {
+        let close = stripped.find(']')?;
+        return Some(format!("[{}]", &stripped[..close]));
+    }
+    Some(authority.split(':').next().unwrap_or(authority).to_string())
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]")
 }
 
 fn password_hint(text: &str) -> bool {
     let lower = text.to_lowercase();
-    lower.contains("password")
-        || lower.contains("passwd")
+    lower.contains("pass")
         || lower.contains("pin")
         || lower.contains("otp")
+        || lower.contains("one-time")
+        || lower.contains("one time")
+        || lower.contains("onetime")
         || lower.contains("密码")
         || lower.contains("口令")
         || lower.contains("验证码")
 }
 
 fn looks_like_plaintext_secret(text: &str) -> bool {
-    text.contains("-----BEGIN ") || text.contains("AKIA") || text.contains("Bearer ")
+    use std::sync::OnceLock;
+    static PATTERNS: OnceLock<Vec<Regex>> = OnceLock::new();
+    let patterns = PATTERNS.get_or_init(|| {
+        [
+            r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
+            r"\bBearer\s+[A-Za-z0-9._~+/=-]{20,}",
+            r"\bAKIA[0-9A-Z]{16}\b",
+            r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b",
+            r"\b(?:4[0-9]{12}(?:[0-9]{3})?|5[1-5][0-9]{14})\b",
+        ]
+        .iter()
+        .filter_map(|pattern| Regex::new(pattern).ok())
+        .collect()
+    });
+    patterns.iter().any(|pattern| pattern.is_match(text))
 }
 
 /// Defense-in-depth validation. Returns every issue; execution is allowed only
@@ -507,7 +606,7 @@ pub fn validate_flow(
     match flow.platform.as_str() {
         "web" => match parse_origin(&flow.app_scope.value) {
             Some(origin) => {
-                if origin != flow.app_scope.value.trim_end_matches('/').to_lowercase() {
+                if !is_bare_origin(&flow.app_scope.value) {
                     diag(
                         &mut issues,
                         "error",
@@ -517,11 +616,8 @@ pub fn validate_flow(
                         "web app_scope must be a bare origin".into(),
                     );
                 }
-                if origin.starts_with("http://")
-                    && !origin.contains("127.0.0.1")
-                    && !origin.contains("localhost")
-                    && !origin.contains("[::1]")
-                {
+                let host = origin_host(&origin).unwrap_or_default();
+                if origin.starts_with("http://") && !is_loopback_host(&host) {
                     diag(
                         &mut issues,
                         "error",
@@ -657,6 +753,36 @@ pub fn validate_flow(
             "/permissions",
             "read-ui required to observe UI".into(),
         );
+    }
+    if let Some(policy) = flow
+        .defaults
+        .as_ref()
+        .and_then(|defaults| defaults.evidence_policy.as_ref())
+    {
+        if let Some(capture) = &policy.capture {
+            if !matches!(capture.as_str(), "none" | "target" | "viewport") {
+                diag(
+                    &mut issues,
+                    "error",
+                    "INVALID_IR",
+                    "evidence.capture",
+                    "/defaults/evidence_policy/capture",
+                    "invalid capture policy".into(),
+                );
+            }
+        }
+        if let Some(save_on) = &policy.save_on {
+            if !matches!(save_on.as_str(), "failure" | "always" | "never") {
+                diag(
+                    &mut issues,
+                    "error",
+                    "INVALID_IR",
+                    "evidence.save-on",
+                    "/defaults/evidence_policy/save_on",
+                    "invalid save_on policy".into(),
+                );
+            }
+        }
     }
 
     let mut step_ids: BTreeSet<String> = BTreeSet::new();
@@ -974,6 +1100,108 @@ pub fn validate_flow(
             }
         }
 
+        // Launch target must stay inside the flow's declared app scope.
+        if step.action == Action::Launch {
+            let params = step.params.as_ref().and_then(Value::as_object);
+            match flow.platform.as_str() {
+                "web" => {
+                    let scope_value = parse_origin(&flow.app_scope.value)
+                        .unwrap_or_else(|| {
+                            flow.app_scope
+                                .value
+                                .trim()
+                                .trim_end_matches('/')
+                                .to_lowercase()
+                        });
+                    match params.and_then(|p| p.get("app_id")).and_then(Value::as_str) {
+                        Some(app_id)
+                            if app_id.trim().trim_end_matches('/').to_lowercase()
+                                == scope_value => {}
+                        Some(_) => diag(
+                            &mut issues,
+                            "error",
+                            "UNSAFE_FLOW",
+                            "step.launch-app-id-mismatch",
+                            &format!("{base}/params/app_id"),
+                            "launch app_id must equal app_scope.value".into(),
+                        ),
+                        None => diag(
+                            &mut issues,
+                            "error",
+                            "INVALID_IR",
+                            "step.launch-app-id",
+                            &format!("{base}/params/app_id"),
+                            "web launch requires app_id equal to app_scope.value".into(),
+                        ),
+                    }
+                    if let Some(url_value) = params.and_then(|p| p.get("url")) {
+                        match url_value.as_str() {
+                            Some(url) => match parse_origin(url) {
+                                Some(origin) if origin == scope_value => {}
+                                Some(_) => diag(
+                                    &mut issues,
+                                    "error",
+                                    "UNSAFE_FLOW",
+                                    "step.launch-origin-mismatch",
+                                    &format!("{base}/params/url"),
+                                    "launch URL origin must equal app_scope.value".into(),
+                                ),
+                                None => diag(
+                                    &mut issues,
+                                    "error",
+                                    "INVALID_IR",
+                                    "step.launch-url",
+                                    &format!("{base}/params/url"),
+                                    "invalid launch URL".into(),
+                                ),
+                            },
+                            None => diag(
+                                &mut issues,
+                                "error",
+                                "INVALID_IR",
+                                "step.launch-url",
+                                &format!("{base}/params/url"),
+                                "invalid launch URL".into(),
+                            ),
+                        }
+                    }
+                }
+                "windows" => {
+                    let app_id = params
+                        .and_then(|p| p.get("app_id"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if app_id.to_lowercase() != flow.app_scope.value.to_lowercase() {
+                        diag(
+                            &mut issues,
+                            "error",
+                            "UNSAFE_FLOW",
+                            "step.launch-app-id-mismatch",
+                            &format!("{base}/params/app_id"),
+                            "launch app_id must equal app_scope.value".into(),
+                        );
+                    }
+                }
+                "android" => {
+                    let app_id = params
+                        .and_then(|p| p.get("app_id"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if app_id != flow.app_scope.value {
+                        diag(
+                            &mut issues,
+                            "error",
+                            "UNSAFE_FLOW",
+                            "step.launch-app-id-mismatch",
+                            &format!("{base}/params/app_id"),
+                            "launch app_id must equal app_scope.value".into(),
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+
         // Password / secret heuristics.
         let hint_text = step
             .target
@@ -1026,22 +1254,37 @@ pub fn validate_flow(
                 }
             }
         }
+        let defaults_policy = flow
+            .defaults
+            .as_ref()
+            .and_then(|defaults| defaults.evidence_policy.as_ref());
         let capture = step
             .evidence_policy
             .as_ref()
             .and_then(|policy| policy.capture.as_deref())
+            .or_else(|| defaults_policy.and_then(|policy| policy.capture.as_deref()))
             .unwrap_or("target");
         let mask_text = step
             .evidence_policy
             .as_ref()
             .and_then(|policy| policy.mask_text)
+            .or_else(|| defaults_policy.and_then(|policy| policy.mask_text))
             .unwrap_or(true);
+        let input_has_secret_ref = step.action == Action::Input
+            && step
+                .params
+                .as_ref()
+                .and_then(|params| params.get("value"))
+                .and_then(Value::as_str)
+                .map(|value| secret_ref(value).is_some())
+                .unwrap_or(false);
         let sensitive_step = step
             .risk
             .as_deref()
             .map(|risk| risk != "normal")
             .unwrap_or(false)
-            || password_hint(&hint_text);
+            || password_hint(&hint_text)
+            || input_has_secret_ref;
         if sensitive_step && capture != "none" && !mask_text {
             diag(
                 &mut issues,

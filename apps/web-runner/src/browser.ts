@@ -27,10 +27,16 @@ function chromeExecutable(): string | undefined {
 /** Launches the system Chrome (no downloaded browser is required). */
 export async function launchBrowser(options: LaunchOptions = {}): Promise<BrowserSession> {
   const executablePath = chromeExecutable();
+  const args = ['--disable-dev-shm-usage', '--disable-gpu'];
+  const runningAsRoot =
+    process.platform === 'linux' && typeof process.getuid === 'function' && process.getuid() === 0;
+  if (process.env.IB_CHROME_NO_SANDBOX === '1' || runningAsRoot) {
+    args.unshift('--no-sandbox');
+  }
   const browser = await chromium.launch({
     headless: options.headless ?? true,
     ...(executablePath ? { executablePath } : { channel: 'chrome' }),
-    args: ['--no-sandbox', '--disable-dev-shm-usage', '--disable-gpu'],
+    args,
   });
   const context = await browser.newContext({
     viewport: options.viewport ?? { width: 1280, height: 800 },

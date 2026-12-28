@@ -4,7 +4,7 @@
  * before the UI can read it.
  */
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, unlinkSync } from 'node:fs';
+import { existsSync, mkdirSync, statSync, unlinkSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { collectSecretRefs } from '@intentbridge/protocol';
@@ -23,6 +23,7 @@ import {
   type RunResult,
 } from '@intentbridge/web-core';
 import type { AppDatabase } from './db.js';
+import { isPathInside } from './paths.js';
 import type { LocalSecretStore } from './secrets.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -30,16 +31,79 @@ const here = dirname(fileURLToPath(import.meta.url));
 export interface RunOptions {
   variables: Record<string, unknown>;
   trigger?: string;
-  autoApprove?: boolean;
-  pickFirst?: boolean;
   startStepId?: string;
   singleStep?: boolean;
+}
+
+export interface EffectiveEvidencePolicy {
+  capture: 'none' | 'target' | 'viewport';
+  save_on: 'failure' | 'always' | 'never';
+  retention_days: number;
+  mask_selectors: string[];
+  mask_text: boolean;
+}
+
+export function effectiveEvidencePolicy(
+  flow: Flow,
+  step: Step | undefined,
+): EffectiveEvidencePolicy {
+  const defaults = flow.defaults?.evidence_policy;
+  const stepPolicy = step?.evidence_policy;
+  return {
+    capture: stepPolicy?.capture ?? defaults?.capture ?? 'target',
+    save_on: stepPolicy?.save_on ?? defaults?.save_on ?? 'failure',
+    retention_days: stepPolicy?.retention_days ?? defaults?.retention_days ?? 7,
+    mask_selectors: stepPolicy?.mask_selectors ?? defaults?.mask_selectors ?? [],
+    mask_text: stepPolicy?.mask_text ?? defaults?.mask_text ?? true,
+  };
 }
 
 export interface PendingDecision {
   kind: 'approval' | 'disambiguation' | 'outcome' | 'recovery';
   payload: unknown;
   requested_at: string;
+}
+
+function minimalDisambiguationPayload(payload: unknown): unknown {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return payload;
+  const record = payload as Record<string, unknown>;
+  if (!Array.isArray(record['candidates'])) return payload;
+  return {
+    ...record,
+    candidates: record['candidates'].slice(0, 20).map((item) => {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) return item;
+      const entry = item as Record<string, unknown>;
+      const candidate =
+        entry['candidate'] && typeof entry['candidate'] === 'object'
+          ? (entry['candidate'] as Record<string, unknown>)
+          : {};
+      const semantic =
+        candidate['semantic'] && typeof candidate['semantic'] === 'object'
+          ? (candidate['semantic'] as Record<string, unknown>)
+          : undefined;
+      const structure =
+        candidate['structure'] && typeof candidate['structure'] === 'object'
+          ? (candidate['structure'] as Record<string, unknown>)
+          : undefined;
+      return {
+        candidate: {
+          candidate_id: candidate['candidate_id'],
+          ...(semantic
+            ? {
+                semantic: {
+                  role: semantic['role'],
+                  name: semantic['name'],
+                  test_id: semantic['test_id'],
+                },
+              }
+            : {}),
+          ...(structure ? { structure: { path: structure['path'] } } : {}),
+        },
+        total: entry['total'],
+        reasons: entry['reasons'],
+      };
+    }),
+  };
 }
 
 interface ActiveRun {
@@ -197,6 +261,9 @@ export class RunManager {
     if (active.decision) {
       return Promise.reject(new Error('RUN_ALREADY_WAITING'));
     }
+    if (kind !== 'approval' && active.driver) {
+      void this.captureDecisionEvidence(active, active.driver);
+    }
     return new Promise((resolvePromise) => {
       const timer = setTimeout(() => {
         if (active.decision?.timer === timer) {
@@ -217,7 +284,6 @@ export class RunManager {
       active.decision = { kind, resolve: resolvePromise, timer, payload };
       const pending: PendingDecision = { kind, payload, requested_at: new Date().toISOString() };
       this.db.updateRun(active.id, { status: 'paused', pending });
-      if (active.driver) void this.captureDecisionEvidence(active, active.driver);
     });
   }
 
@@ -268,26 +334,25 @@ export class RunManager {
           const step = stepId ? this.stepOf(active.flow, stepId) : undefined;
           const risk = step?.risk ?? 'normal';
           if (!step || (risk !== 'sensitive' && risk !== 'irreversible')) return;
-          const capture =
-            step.evidence_policy?.capture ??
-            active.flow.defaults?.evidence_policy?.capture ??
-            'target';
-          if (capture === 'none' || !evidenceDir) return;
-          const captured = await this.captureDecisionEvidence(active, driver);
+          const policy = effectiveEvidencePolicy(active.flow, step);
+          if (policy.capture === 'none' || !evidenceDir) return;
+          const captured = await this.captureDecisionEvidence(active, driver, stepId);
           if (!captured) {
             throw new Error('sensitive action has no auditable evidence');
           }
         },
         approve: async (summary) => {
-          if (options.autoApprove) return true;
           return (await this.waitDecision(active, 'approval', summary)) === true;
         },
         disambiguate: async (candidates, reason) => {
-          if (options.pickFirst) return candidates[0]?.candidate.candidate_id ?? null;
-          return (await this.waitDecision(active, 'disambiguation', {
-            reason,
-            candidates: candidates.slice(0, 20),
-          })) as string | null;
+          return (await this.waitDecision(
+            active,
+            'disambiguation',
+            minimalDisambiguationPayload({
+              reason,
+              candidates: candidates.slice(0, 20),
+            }),
+          )) as string | null;
         },
         decideOutcome: async (error) => {
           return (await this.waitDecision(active, 'outcome', error)) as
@@ -308,7 +373,11 @@ export class RunManager {
           ]);
         },
         onPause: async (directive) => {
-          this.db.updateRun(runId, { status: 'paused', pending: directive });
+          const pending =
+            directive['kind'] === 'AwaitDisambiguation'
+              ? minimalDisambiguationPayload(directive)
+              : directive;
+          this.db.updateRun(runId, { status: 'paused', pending });
           try {
             await this.capturePauseEvidence(active, driver, directive);
           } catch {
@@ -390,16 +459,26 @@ export class RunManager {
     height: number,
   ): void {
     const settings = this.settings();
-    if (this.db.evidenceBytes() > settings.storage_limit_mb * 1024 * 1024) {
+    const flow = this.active.get(runId)?.flow;
+    const step = flow ? this.stepOf(flow, stepId) : undefined;
+    const policy = flow ? effectiveEvidencePolicy(flow, step) : undefined;
+    const limitBytes = settings.storage_limit_mb * 1024 * 1024;
+    let size = 0;
+    try {
+      size = statSync(path).size;
+    } catch {
+      size = 0;
+    }
+    if (this.db.evidenceBytes() + size > limitBytes) {
       // The driver has already written the PNG; do not leave it untracked.
       try {
         unlinkSync(path);
       } catch {
         /* best effort */
       }
-      return;
+      throw new Error('EVIDENCE_QUOTA_EXCEEDED');
     }
-    const retention = Math.max(0, settings.evidence_retention_days);
+    const retention = Math.max(0, policy?.retention_days ?? settings.evidence_retention_days);
     const expires = new Date(Date.now() + retention * 24 * 60 * 60 * 1000).toISOString();
     try {
       this.db.addEvidence({
@@ -431,11 +510,14 @@ export class RunManager {
   private async captureDecisionEvidence(
     active: ActiveRun,
     driver: PlaywrightDriver,
+    stepIdOverride?: string,
   ): Promise<boolean> {
     const snapshot = driver.lastSnapshot;
     if (!snapshot) return false;
-    const stepId = active.lastStepId ?? 'pause';
+    const stepId = stepIdOverride ?? active.lastStepId ?? 'pause';
     const step = this.stepOf(active.flow, stepId);
+    const policy = effectiveEvidencePolicy(active.flow, step);
+    if (policy.capture === 'none') return false;
     const targetId =
       step?.target?.anchors.native_identity?.value ?? step?.target?.anchors.semantic?.test_id;
     const candidate =
@@ -446,14 +528,15 @@ export class RunManager {
       ) ?? snapshot.candidates.find((item) => item.in_viewport);
     if (!candidate?.rect) return false;
     try {
-      await driver.captureEvidence({
+      const captured = await driver.captureEvidence({
         stepId,
         rect: candidate.rect,
         label: 'decision',
         framePath: candidate.frame_path ?? [],
-        maskSelectors: step?.evidence_policy?.mask_selectors ?? [],
+        maskSelectors: policy.mask_selectors,
+        maskText: policy.mask_text,
       });
-      return true;
+      return Boolean(captured);
     } catch {
       return false;
     }
@@ -475,12 +558,15 @@ export class RunManager {
     const candidate = snapshot.candidates.find((item) => item.candidate_id === candidateId);
     if (!candidate?.rect) return;
     const step = this.stepOf(active.flow, stepId);
+    const policy = effectiveEvidencePolicy(active.flow, step);
+    if (policy.capture === 'none') return;
     await driver.captureEvidence({
       stepId,
       rect: candidate.rect,
       label: 'paused',
       framePath: candidate.frame_path ?? [],
-      maskSelectors: step?.evidence_policy?.mask_selectors ?? [],
+      maskSelectors: policy.mask_selectors,
+      maskText: policy.mask_text,
     });
   }
 
@@ -498,21 +584,25 @@ export class RunManager {
     );
     if (!candidate?.rect) return;
     const step = lastAction ? this.stepOf(active.flow, lastAction.step_id) : undefined;
+    const policy = effectiveEvidencePolicy(active.flow, step);
+    if (policy.capture === 'none') return;
     await driver.captureEvidence({
       stepId: lastAction?.step_id ?? 'run',
       rect: candidate.rect,
       label: 'failure',
       framePath: candidate.frame_path ?? [],
-      maskSelectors: step?.evidence_policy?.mask_selectors ?? [],
+      maskSelectors: policy.mask_selectors,
+      maskText: policy.mask_text,
     });
   }
 
   cleanupEvidence(): void {
     const expired = this.db.deleteExpiredEvidence();
+    const evidenceRoot = resolve(this.dataDir, 'evidence');
     for (const item of expired) {
       try {
         const resolved = resolve(item.path);
-        if (resolved.startsWith(resolve(this.dataDir, 'evidence'))) {
+        if (isPathInside(evidenceRoot, resolved)) {
           unlinkSync(resolved);
         }
       } catch {

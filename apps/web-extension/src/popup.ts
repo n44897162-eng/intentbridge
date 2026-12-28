@@ -186,9 +186,9 @@ function renderPending(): void {
 
 async function grantCurrentSite(): Promise<void> {
   if (!activeTabUrl) return;
-  const origin = new URL(activeTabUrl).origin;
+  const url = new URL(activeTabUrl);
   const granted = await chrome.permissions.request({
-    origins: [`${origin}/*`],
+    origins: [`${url.protocol}//${url.hostname}/*`],
   } as chrome.permissions.Permissions);
   if (!granted) throw new Error('站点授权被拒绝');
 }
@@ -226,15 +226,11 @@ async function runFlow(flow: Flow): Promise<void> {
       (variable.default === undefined ? '' : String(variable.default));
     if (value !== '') variables[variable.name] = value;
   }
-  const auto = Boolean(
-    (document.getElementById('auto-approve') as HTMLInputElement | null)?.checked,
-  );
   const response = await send<{ ok: boolean; error?: string }>({
     type: 'ib:run-flow',
     flowId: flow.flow_id,
     tabId: activeTabId,
     variables,
-    autoApprove: auto,
   });
   if (!response?.ok) throw new Error(response?.error ?? 'run failed');
   await refreshStatus();
@@ -315,12 +311,6 @@ async function renderFlows(): Promise<void> {
                     },
                   }),
                 ),
-              ),
-              el(
-                'label',
-                { className: 'field' },
-                el('span', { className: 'muted small' }, '自动批准 sensitive 步骤'),
-                el('input', { type: 'checkbox', id: 'auto-approve' }),
               ),
               el(
                 'button',

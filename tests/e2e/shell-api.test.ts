@@ -1,4 +1,13 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -176,36 +185,56 @@ describe('shell API contract', () => {
   });
 
   it('refuses evidence paths outside the data directory', async () => {
-    app.db.addEvidence({
-      id: 'ev-trap',
-      run_id: 'run-x',
-      step_id: 'step-1',
-      path: '/etc/passwd',
-      sha256: '0'.repeat(64),
-      sensitive: 0,
-      width: null,
-      height: null,
-      created_at: new Date().toISOString(),
-      expires_at: new Date(Date.now() + 60_000).toISOString(),
-    });
-    const response = await call('GET', '/api/evidence/ev-trap');
-    expect(response.status).toBe(403);
+    const outsideDir = mkdtempSync(join(tmpdir(), 'ib-outside-'));
+    const outsideFile = join(outsideDir, 'secret.png');
+    writeFileSync(outsideFile, 'outside-secret');
+    try {
+      app.db.addEvidence({
+        id: 'ev-trap',
+        run_id: 'run-x',
+        step_id: 'step-1',
+        path: outsideFile,
+        sha256: '0'.repeat(64),
+        sensitive: 0,
+        width: null,
+        height: null,
+        created_at: new Date().toISOString(),
+        expires_at: new Date(Date.now() + 60_000).toISOString(),
+      });
+      const response = await call('GET', '/api/evidence/ev-trap');
+      expect(response.status).toBe(403);
 
-    const linkPath = join(dataDir, 'evidence', 'link.png');
-    symlinkSync('/etc/passwd', linkPath);
-    app.db.addEvidence({
-      id: 'ev-symlink',
-      run_id: 'run-x',
-      step_id: 'step-1',
-      path: linkPath,
-      sha256: '0'.repeat(64),
-      sensitive: 0,
-      width: null,
-      height: null,
-      created_at: new Date().toISOString(),
-      expires_at: new Date(Date.now() + 60_000).toISOString(),
-    });
-    expect((await call('GET', '/api/evidence/ev-symlink')).status).toBe(403);
+      let evidenceLinkPath: string;
+      const linkPath = join(dataDir, 'evidence', 'link.png');
+      try {
+        symlinkSync(outsideFile, linkPath);
+        evidenceLinkPath = linkPath;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (process.platform === 'win32' && (code === 'EPERM' || code === 'ENOTSUP')) {
+          const junctionDir = join(dataDir, 'evidence', 'link-dir');
+          symlinkSync(outsideDir, junctionDir, 'junction');
+          evidenceLinkPath = join(junctionDir, 'secret.png');
+        } else {
+          throw error;
+        }
+      }
+      app.db.addEvidence({
+        id: 'ev-symlink',
+        run_id: 'run-x',
+        step_id: 'step-1',
+        path: evidenceLinkPath,
+        sha256: '0'.repeat(64),
+        sensitive: 0,
+        width: null,
+        height: null,
+        created_at: new Date().toISOString(),
+        expires_at: new Date(Date.now() + 60_000).toISOString(),
+      });
+      expect((await call('GET', '/api/evidence/ev-symlink')).status).toBe(403);
+    } finally {
+      rmSync(outsideDir, { recursive: true, force: true });
+    }
   });
 
   it('records sessions and refuses to finalize an empty recording', async () => {
@@ -242,5 +271,82 @@ describe('shell API contract', () => {
     const flowId = ((await imported.json()) as { flow: Flow }).flow.flow_id;
     const run = await call('POST', `/api/flows/${flowId}/runs`, { variables: {} });
     expect(run.status).toBe(422);
+  });
+
+  it('rejects auto_approve and pick bypass fields on run creation', async () => {
+    const withAuto = await call('POST', `/api/flows/${golden.flow_id}/runs`, {
+      variables: { keyword: '报告' },
+      auto_approve: true,
+    });
+    expect(withAuto.status).toBe(400);
+    const withPick = await call('POST', `/api/flows/${golden.flow_id}/runs`, {
+      variables: { keyword: '报告' },
+      pick: 'first',
+    });
+    expect(withPick.status).toBe(400);
+  });
+
+  it('rejects non-object JSON bodies and malformed Host headers', async () => {
+    const nullBody = await call('POST', '/api/flows/import', null);
+    expect(nullBody.status).toBe(400);
+    const arrayBody = await call('PUT', '/api/settings', []);
+    expect(arrayBody.status).toBe(400);
+    const status = await new Promise<number>((resolvePromise, reject) => {
+      const req = httpRequest(
+        {
+          host: '127.0.0.1',
+          port: app.port,
+          path: '/api/health',
+          method: 'GET',
+          headers: { Host: '[' },
+        },
+        (res) => {
+          res.resume();
+          resolvePromise(res.statusCode ?? 0);
+        },
+      );
+      req.on('error', reject);
+      req.end();
+    });
+    expect(status).toBe(400);
+  });
+
+  it('requires encryption or explicit confirmation for flows with secret refs', async () => {
+    const secretFlow = JSON.parse(JSON.stringify(golden)) as Flow;
+    (secretFlow.steps[1]!.params as { value: string }).value = 'secret://bank-pin';
+    const imported = await call('POST', '/api/flows/import', {
+      document: secretFlow,
+      new_id: true,
+    });
+    expect(imported.status).toBe(201);
+    const flowId = ((await imported.json()) as { flow: Flow }).flow.flow_id;
+    const blocked = await call('GET', `/api/flows/${flowId}/export`);
+    expect(blocked.status).toBe(409);
+    const blockedBody = (await blocked.json()) as { error: { code: string } };
+    expect(blockedBody.error.code).toBe('ENCRYPTION_REQUIRED');
+    const confirmed = await call('GET', `/api/flows/${flowId}/export?confirm_plain=true`);
+    expect(confirmed.status).toBe(200);
+    expect(confirmed.headers.get('x-ib-warning')).toBe('flow-contains-secret-references');
+  });
+
+  it('does not delete sibling evidence files during cleanup', async () => {
+    const siblingDir = join(dataDir, 'evidence-other');
+    const siblingFile = join(siblingDir, 'keep.png');
+    mkdirSync(siblingDir, { recursive: true });
+    writeFileSync(siblingFile, 'keep');
+    app.db.addEvidence({
+      id: 'ev-sibling',
+      run_id: 'run-x',
+      step_id: 'step-1',
+      path: siblingFile,
+      sha256: '0'.repeat(64),
+      sensitive: 0,
+      width: null,
+      height: null,
+      created_at: new Date(Date.now() - 86_400_000).toISOString(),
+      expires_at: new Date(Date.now() - 60_000).toISOString(),
+    });
+    app.runs.cleanupEvidence();
+    expect(existsSync(siblingFile)).toBe(true);
   });
 });
