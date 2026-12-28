@@ -1574,8 +1574,7 @@ fn scroll_postcondition_failure_pauses_outcome_unknown() {
     assert_eq!(result.engine.state().as_str(), "FAILED");
     let pauses = event_payloads(&result.engine, "RunPaused");
     assert!(pauses.iter().any(|payload| {
-        payload["reason"] == "outcome_unknown"
-            && payload["error"]["code"] == "POSTCONDITION_FAILED"
+        payload["reason"] == "outcome_unknown" && payload["error"]["code"] == "POSTCONDITION_FAILED"
     }));
 }
 
@@ -1635,7 +1634,9 @@ fn end_step_evaluates_preconditions_before_finishing() {
     let result = drive(configured_engine(flow), Host::new());
     assert_eq!(result.engine.state().as_str(), "SUCCEEDED");
     let observations = event_payloads(&result.engine, "ObservationRecorded");
-    assert!(observations.iter().any(|payload| payload["purpose"] == "precondition"));
+    assert!(observations
+        .iter()
+        .any(|payload| payload["purpose"] == "precondition"));
 }
 
 #[test]

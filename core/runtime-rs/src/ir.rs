@@ -1105,14 +1105,13 @@ pub fn validate_flow(
             let params = step.params.as_ref().and_then(Value::as_object);
             match flow.platform.as_str() {
                 "web" => {
-                    let scope_value = parse_origin(&flow.app_scope.value)
-                        .unwrap_or_else(|| {
-                            flow.app_scope
-                                .value
-                                .trim()
-                                .trim_end_matches('/')
-                                .to_lowercase()
-                        });
+                    let scope_value = parse_origin(&flow.app_scope.value).unwrap_or_else(|| {
+                        flow.app_scope
+                            .value
+                            .trim()
+                            .trim_end_matches('/')
+                            .to_lowercase()
+                    });
                     match params.and_then(|p| p.get("app_id")).and_then(Value::as_str) {
                         Some(app_id)
                             if app_id.trim().trim_end_matches('/').to_lowercase()
