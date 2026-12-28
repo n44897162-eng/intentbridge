@@ -632,8 +632,10 @@ mod tests {
             default_ranking.decision,
             Decision::Confirm(ConfirmReason::LowConfidence)
         );
-        let mut permissive = AnchorConfig::default();
-        permissive.allow_visual_only_auto = true;
+        let permissive = AnchorConfig {
+            allow_visual_only_auto: true,
+            ..AnchorConfig::default()
+        };
         let permissive_ranking = rank(
             &target,
             &permissive,
