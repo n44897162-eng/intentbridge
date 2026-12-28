@@ -2757,28 +2757,6 @@ impl Engine {
                         may_have_side_effects = true;
                     }
                 }
-                "StepSucceeded" => {
-                    if event
-                        .payload
-                        .get("action")
-                        .and_then(Value::as_str)
-                        .map(|action| {
-                            matches!(
-                                action,
-                                "click"
-                                    | "input"
-                                    | "select"
-                                    | "scroll"
-                                    | "launch"
-                                    | "read-text"
-                                    | "activate"
-                            )
-                        })
-                        .unwrap_or(false)
-                    {
-                        may_have_side_effects = false;
-                    }
-                }
                 "RunFinished" => {
                     terminated = true;
                     final_state = Some(match event.payload.get("status").and_then(Value::as_str) {
