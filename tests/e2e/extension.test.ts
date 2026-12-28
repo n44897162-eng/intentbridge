@@ -177,7 +177,6 @@ describe.skipIf(!hasDisplay)('MV3 extension (real Chromium)', () => {
           flowId: args.flowId,
           tabId: args.tabId,
           variables: {},
-          autoApprove: true,
         }),
       { flowId: stopped.flow!.flow_id, tabId: tabId as number },
     )) as { ok: boolean; error?: string };
@@ -230,12 +229,12 @@ describe.skipIf(!hasDisplay)('MV3 extension (real Chromium)', () => {
           flowId: args.flowId,
           tabId: args.tabId,
           variables: {},
-          autoApprove: true,
         }),
       { flowId: stopped.flow!.flow_id, tabId: tabId as number },
     );
     let enriched: {
       status?: string;
+      pending?: { kind?: string } | null;
       visuals_enriched?: number;
       evidence_count?: number;
       error?: { message?: string };
@@ -245,6 +244,11 @@ describe.skipIf(!hasDisplay)('MV3 extension (real Chromium)', () => {
         chrome.runtime.sendMessage({ type: 'ib:get-runtime' }),
       )) as { runtime: typeof enriched };
       enriched = response.runtime ?? {};
+      if (enriched.status === 'paused' && enriched.pending?.kind === 'approval') {
+        await popup.evaluate(() =>
+          chrome.runtime.sendMessage({ type: 'ib:decision', kind: 'approval', value: true }),
+        );
+      }
       if (enriched.status === 'finished') break;
       await new Promise((resolvePromise) => setTimeout(resolvePromise, 250));
     }

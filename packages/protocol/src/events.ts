@@ -85,12 +85,19 @@ export function validateRunEventStream(events: readonly RunEvent[], runId: strin
   let lastSeq = 0;
   const seen = new Set<string>();
   for (const event of events) {
-    errors.push(...validateRunEvent(event, runId).map((m) => `seq ${event?.seq}: ${m}`));
-    if (event.seq !== lastSeq + 1)
-      errors.push(`seq gap: expected ${lastSeq + 1}, got ${event.seq}`);
-    if (seen.has(event.event_id)) errors.push(`duplicate event_id ${event.event_id}`);
-    seen.add(event.event_id);
-    lastSeq = event.seq;
+    const validObject = typeof event === 'object' && event !== null && !Array.isArray(event);
+    const seqLabel =
+      validObject && typeof (event as { seq?: unknown }).seq === 'number'
+        ? String((event as { seq: number }).seq)
+        : '?';
+    errors.push(...validateRunEvent(event, runId).map((m) => `seq ${seqLabel}: ${m}`));
+    if (!validObject) continue;
+    const record = event as RunEvent;
+    if (record.seq !== lastSeq + 1)
+      errors.push(`seq gap: expected ${lastSeq + 1}, got ${record.seq}`);
+    if (seen.has(record.event_id)) errors.push(`duplicate event_id ${record.event_id}`);
+    seen.add(record.event_id);
+    lastSeq = record.seq;
   }
   return errors;
 }

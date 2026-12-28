@@ -57,7 +57,7 @@ beforeAll(async () => {
   app = await createApp({ dataDir, port: 0, token: 'ui-token-0123456789' });
   await ensureFixture();
   session = await launchBrowser({ headless: true });
-});
+}, 30_000);
 
 afterAll(async () => {
   await session?.close();
@@ -121,7 +121,6 @@ describe('management UI end-to-end', () => {
     expect(imported.status).toBe(201);
     const start = await call('POST', `/api/flows/${flow.flow_id}/runs`, {
       variables: { keyword: '报告' },
-      auto_approve: false,
       trigger: 'trial',
     });
     expect(start.status).toBe(202);

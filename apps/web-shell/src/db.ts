@@ -8,6 +8,7 @@ import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { copyFileSync, existsSync, mkdirSync, readdirSync, statSync, unlinkSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { hashJson, type Flow } from '@intentbridge/action-ir';
+import { isPathInside } from './paths.js';
 
 export const DB_SCHEMA_VERSION = 1;
 
@@ -244,7 +245,7 @@ export class AppDatabase {
   restoreFrom(backupPath: string): void {
     const resolved = resolve(backupPath);
     const backups = join(this.dataDir, 'backups');
-    if (!resolved.startsWith(backups + '/') || !existsSync(resolved)) {
+    if (!isPathInside(backups, resolved) || !existsSync(resolved)) {
       throw new Error('backup path is outside the backups directory');
     }
     this.close();

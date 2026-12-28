@@ -38,23 +38,25 @@ class FlowExecutor(private val context: Context) {
         var lastSeq = 0
         var output: JSONObject
 
+        fun persistEvents(response: JSONObject) {
+            val result = response.optJSONObject("result") ?: return
+            val events = result.optJSONArray("events") ?: return
+            for (i in 0 until events.length()) {
+                val event = events.optJSONObject(i) ?: continue
+                val seq = event.optInt("seq", lastSeq + 1)
+                if (seq > lastSeq) {
+                    repository.appendEvent(runId, seq, event.toString())
+                    lastSeq = seq
+                }
+            }
+        }
+
         suspend fun submit(input: JSONObject): JSONObject {
             val now = SystemClock.elapsedRealtime().toDouble() - startedMono
             input.put("now_mono_ms", now)
             val response = JSONObject(engine.command(JSONObject().put("cmd", "submit").put("input", input).toString()))
-            val result = response.optJSONObject("result") ?: JSONObject()
-            val events = result.optJSONArray("events")
-            if (events != null) {
-                for (i in 0 until events.length()) {
-                    val event = events.getJSONObject(i)
-                    val seq = event.optInt("seq", lastSeq + 1)
-                    if (seq > lastSeq) {
-                        repository.appendEvent(runId, seq, event.toString())
-                        lastSeq = seq
-                    }
-                }
-            }
-            return result
+            persistEvents(response)
+            return response.optJSONObject("result") ?: JSONObject()
         }
 
         fun facts(): JSONObject {
@@ -75,8 +77,10 @@ class FlowExecutor(private val context: Context) {
             if (!load.optBoolean("ok")) return fail(repository, runId, load.optJSONObject("error"))
             val validate = JSONObject(engine.command(JSONObject().put("cmd", "validate").toString()))
             if (!validate.optBoolean("ok")) return fail(repository, runId, validate.optJSONObject("error"))
-            engine.command(JSONObject().put("cmd", "arm").toString())
-            output = JSONObject(
+            val armResponse = JSONObject(engine.command(JSONObject().put("cmd", "arm").toString()))
+            persistEvents(armResponse)
+            if (!armResponse.optBoolean("ok")) return fail(repository, runId, armResponse.optJSONObject("error"))
+            val startResponse = JSONObject(
                 engine.command(
                     JSONObject().put("cmd", "start")
                         .put("run_id", runId)
@@ -85,7 +89,10 @@ class FlowExecutor(private val context: Context) {
                         .put("variables", JSONObject(variables as Map<*, *>))
                         .toString(),
                 ),
-            ).optJSONObject("result") ?: JSONObject()
+            )
+            persistEvents(startResponse)
+            if (!startResponse.optBoolean("ok")) return fail(repository, runId, startResponse.optJSONObject("error"))
+            output = startResponse.optJSONObject("result") ?: JSONObject()
 
             repeat(500) {
                 val snapshot = service.snapshot()

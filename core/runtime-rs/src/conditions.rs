@@ -68,9 +68,14 @@ pub fn text_matches(
     match matcher_type {
         "equals" => observed_n == pattern_n,
         "contains" => !pattern_n.is_empty() && observed_n.contains(&pattern_n),
-        "regex" => Regex::new(pattern)
-            .map(|re| re.is_match(observed))
-            .unwrap_or(false),
+        "regex" => {
+            let compiled = if case_sensitive {
+                Regex::new(pattern)
+            } else {
+                Regex::new(&format!("(?i){pattern}"))
+            };
+            compiled.map(|re| re.is_match(observed)).unwrap_or(false)
+        }
         "glob" => Regex::new(&glob_to_regex(&pattern_n))
             .map(|re| re.is_match(&observed_n))
             .unwrap_or(false),
@@ -250,7 +255,7 @@ fn value_type_name(value: &Value) -> &'static str {
 
 fn json_equal(left: &Value, right: &Value) -> bool {
     match (left, right) {
-        (Value::String(a), Value::String(b)) => norm(a, false) == norm(b, false),
+        (Value::String(a), Value::String(b)) => a == b,
         (Value::Number(a), Value::Number(b)) => a.as_f64() == b.as_f64(),
         _ => left == right,
     }

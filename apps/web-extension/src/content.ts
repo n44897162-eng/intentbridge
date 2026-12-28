@@ -23,7 +23,7 @@ interface Installed {
 
   installHelpersInPage();
   try {
-    if (window.sessionStorage.getItem('__ibRecorderState')) installRecorderInPage();
+    installRecorderInPage({ restoreOnly: true });
   } catch {
     /* no recording in this document */
   }
@@ -59,7 +59,29 @@ interface Installed {
     return null;
   }
 
+  function deepQueryAll(rootNode: Document | ShadowRoot, selector: string): Element[] {
+    const results: Element[] = [];
+    try {
+      results.push(...Array.from(rootNode.querySelectorAll(selector)));
+    } catch {
+      return results;
+    }
+    for (const element of Array.from(rootNode.querySelectorAll('*'))) {
+      const shadow = (element as HTMLElement).shadowRoot;
+      if (shadow) results.push(...deepQueryAll(shadow, selector));
+    }
+    return results;
+  }
+
   function setInputValue(element: HTMLInputElement | HTMLTextAreaElement, value: string): void {
+    if ((element as HTMLElement).isContentEditable) {
+      element.textContent = value;
+      element.dispatchEvent(
+        new InputEvent('input', { bubbles: true, inputType: 'insertText', data: value }),
+      );
+      element.dispatchEvent(new Event('change', { bubbles: true }));
+      return;
+    }
     const prototype =
       element instanceof HTMLTextAreaElement
         ? HTMLTextAreaElement.prototype
@@ -69,6 +91,99 @@ interface Installed {
     else element.value = value;
     element.dispatchEvent(new Event('input', { bubbles: true }));
     element.dispatchEvent(new Event('change', { bubbles: true }));
+  }
+
+  function evidenceRegions(
+    candidateId: string | null,
+    maskSelectors: string[],
+    maskText: boolean,
+  ): {
+    target: { x: number; y: number; w: number; h: number } | null;
+    sensitive: Array<{ x: number; y: number; w: number; h: number }>;
+    mask: Array<{ x: number; y: number; w: number; h: number }>;
+    viewport: { w: number; h: number };
+  } {
+    const viewport = { w: window.innerWidth, h: window.innerHeight };
+    const targetElement = candidateId ? deepFind(document, candidateId) : null;
+    let target: { x: number; y: number; w: number; h: number } | null = null;
+    if (targetElement) {
+      const rect = targetElement.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        target = { x: rect.left, y: rect.top, w: rect.width, h: rect.height };
+      }
+    }
+    const collect = (
+      selectors: string[],
+    ): Array<{ x: number; y: number; w: number; h: number }> => {
+      const rects: Array<{ x: number; y: number; w: number; h: number }> = [];
+      for (const selector of selectors) {
+        if (typeof selector !== 'string' || selector.trim() === '') continue;
+        try {
+          for (const element of deepQueryAll(document, selector)) {
+            const rect = element.getBoundingClientRect();
+            if (rect.width > 0 && rect.height > 0) {
+              rects.push({ x: rect.left, y: rect.top, w: rect.width, h: rect.height });
+            }
+          }
+        } catch {
+          /* invalid selector */
+        }
+      }
+      return rects;
+    };
+    const sensitive = collect([
+      'input[type="password"]',
+      'input[autocomplete="one-time-code"]',
+      'input[autocomplete*="password" i]',
+      'textarea[autocomplete*="password" i]',
+      '[aria-label*="password" i]',
+      '[aria-label*="passcode" i]',
+      '[aria-label*="otp" i]',
+      '[aria-label*="one-time" i]',
+      '[aria-label*="密码"]',
+      '[aria-label*="验证码"]',
+    ]);
+    const mask = collect(maskSelectors);
+    if (maskText) {
+      const textSelectors = [
+        'h1',
+        'h2',
+        'h3',
+        'h4',
+        'h5',
+        'h6',
+        'p',
+        'span',
+        'label',
+        'li',
+        'td',
+        'th',
+        'dt',
+        'dd',
+        'a',
+        'button',
+        'strong',
+        'em',
+        'small',
+        'code',
+        'pre',
+        'blockquote',
+        'input',
+        'textarea',
+        'select',
+        '[contenteditable="true"]',
+      ];
+      const bounds = target ?? { x: 0, y: 0, w: viewport.w, h: viewport.h };
+      const textRects = collect(textSelectors).filter(
+        (rect) =>
+          rect.x < bounds.x + bounds.w &&
+          rect.x + rect.w > bounds.x &&
+          rect.y < bounds.y + bounds.h &&
+          rect.y + rect.h > bounds.y,
+      );
+      mask.push(...textRects.slice(0, 200));
+    }
+    return { target, sensitive, mask, viewport };
   }
 
   function performAct(request: ActionRequest): {
@@ -95,8 +210,10 @@ interface Installed {
         }
         field.focus();
         const incoming = String(request.params['value'] ?? '');
-        const next =
-          request.params['clear_first'] === false ? `${field.value}${incoming}` : incoming;
+        const current = (field as HTMLElement).isContentEditable
+          ? (field.textContent ?? '')
+          : field.value;
+        const next = request.params['clear_first'] === false ? `${current}${incoming}` : incoming;
         setInputValue(field, next);
         if (request.params['submit'] === true) {
           if (field.form) field.form.requestSubmit();
@@ -191,6 +308,21 @@ interface Installed {
           }
           if (type === 'ib:act') {
             sendResponse({ ok: true, result: performAct(message['request'] as ActionRequest) });
+            return;
+          }
+          if (type === 'ib:evidence-regions') {
+            const candidateId =
+              typeof message['candidateId'] === 'string' ? message['candidateId'] : null;
+            const maskSelectors = Array.isArray(message['maskSelectors'])
+              ? (message['maskSelectors'] as unknown[]).filter(
+                  (item): item is string => typeof item === 'string',
+                )
+              : [];
+            const maskText = message['maskText'] !== false;
+            sendResponse({
+              ok: true,
+              regions: evidenceRegions(candidateId, maskSelectors, maskText),
+            });
             return;
           }
           if (type === 'ib:state') {

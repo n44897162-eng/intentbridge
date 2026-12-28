@@ -41,8 +41,12 @@ function error(diagnostics: Diagnostic[], rule: string, path: string, message: s
   diagnostics.push({ severity: 'error', code: 'MIGRATION_FAILED', rule, path, message });
 }
 
-function asArray(value: unknown): Json[] {
-  return Array.isArray(value) ? (value as Json[]) : [];
+function asArray(value: unknown): unknown[] {
+  return Array.isArray(value) ? value : [];
+}
+
+function isPlainObject(value: unknown): value is Json {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 /** 0.8.0: flat `actions` with imperative selectors. */
@@ -59,8 +63,9 @@ const migrate080to090: Migration = {
       createdBy: doc.createdBy ?? doc.created_by ?? 'migration',
       revision: typeof doc.revision === 'number' ? doc.revision : 1,
     };
-    const scope = (doc.appScope ?? doc.app_scope) as Json | undefined;
-    if (scope && typeof scope === 'object') {
+    const rawScope = doc.appScope ?? doc.app_scope;
+    if (isPlainObject(rawScope)) {
+      const scope = rawScope;
       const kind = typeof scope.type === 'string' ? scope.type : scope.kind;
       const value = scope.target ?? scope.value;
       out.appScope = {
@@ -84,25 +89,46 @@ const migrate080to090: Migration = {
         '0.8.0 document has no app scope',
       );
     }
-    const vars = asArray(doc.vars ?? doc.variables).map((item) => ({
-      name: item.key ?? item.name,
-      type:
-        item.kind === 'text'
-          ? 'string'
-          : item.kind === 'number'
-            ? 'number'
-            : item.kind === 'bool'
-              ? 'boolean'
-              : (item.type ?? 'string'),
-      required: item.required ?? false,
-      sensitive: item.secret ?? item.sensitive ?? false,
-    }));
+    const vars: Json[] = [];
+    asArray(doc.vars ?? doc.variables).forEach((item, index) => {
+      if (!isPlainObject(item)) {
+        error(
+          diagnostics,
+          'migration.invalid-variable',
+          `/variables/${index}`,
+          'variable entry must be an object',
+        );
+        return;
+      }
+      vars.push({
+        name: item.key ?? item.name,
+        type:
+          item.kind === 'text'
+            ? 'string'
+            : item.kind === 'number'
+              ? 'number'
+              : item.kind === 'bool'
+                ? 'boolean'
+                : (item.type ?? 'string'),
+        required: item.required ?? false,
+        sensitive: item.secret ?? item.sensitive ?? false,
+      });
+    });
     out.variables = vars;
     out.permissions = Array.isArray(doc.permissions)
       ? doc.permissions
       : ['read-ui', 'click', 'type'];
     const steps: Json[] = [];
     asArray(doc.actions).forEach((action, index) => {
+      if (!isPlainObject(action)) {
+        error(
+          diagnostics,
+          'migration.invalid-action',
+          `/steps/${index}`,
+          'action entry must be an object',
+        );
+        return;
+      }
       const id = typeof action.id === 'string' ? action.id : `s${index + 1}`;
       const kind = String(action.kind ?? 'noop');
       const selector = action.selector;
@@ -180,17 +206,38 @@ const migrate090to100: Migration = {
     copy('labels', 'labels');
     copy('notes', 'notes');
 
-    const scope = (doc.appScope ?? doc.app_scope) as Json | undefined;
-    if (scope) {
-      out.app_scope = {
-        kind: scope.kind,
-        value: scope.value,
-        ...(scope.process_name ? { process_name: scope.process_name } : {}),
-        ...(scope.window_title ? { window_title: scope.window_title } : {}),
-        ...(scope.activity_hint ? { activity_hint: scope.activity_hint } : {}),
-      };
+    const rawScope = doc.appScope ?? doc.app_scope;
+    let scope: Json | undefined;
+    if (rawScope !== undefined) {
+      if (isPlainObject(rawScope)) {
+        scope = rawScope;
+        out.app_scope = {
+          kind: scope.kind,
+          value: scope.value,
+          ...(scope.process_name ? { process_name: scope.process_name } : {}),
+          ...(scope.window_title ? { window_title: scope.window_title } : {}),
+          ...(scope.activity_hint ? { activity_hint: scope.activity_hint } : {}),
+        };
+      } else {
+        error(
+          diagnostics,
+          'migration.invalid-app-scope',
+          '/app_scope',
+          'app_scope must be an object',
+        );
+      }
     }
-    out.variables = asArray(doc.variables).map((item) => {
+    const variables: Json[] = [];
+    asArray(doc.variables).forEach((item, index) => {
+      if (!isPlainObject(item)) {
+        error(
+          diagnostics,
+          'migration.invalid-variable',
+          `/variables/${index}`,
+          'variable entry must be an object',
+        );
+        return;
+      }
       const mapped: Json = {
         name: item.name,
         type: item.type ?? 'string',
@@ -202,11 +249,22 @@ const migrate090to100: Migration = {
       if (item.pattern !== undefined) mapped.pattern = item.pattern;
       if (item.min_length !== undefined) mapped.min_length = item.min_length;
       if (item.max_length !== undefined) mapped.max_length = item.max_length;
-      return mapped;
+      variables.push(mapped);
     });
+    out.variables = variables;
     out.permissions = Array.isArray(doc.permissions) ? doc.permissions : [];
 
-    out.steps = asArray(doc.steps).map((step, index) => {
+    const steps: Json[] = [];
+    asArray(doc.steps).forEach((step, index) => {
+      if (!isPlainObject(step)) {
+        error(
+          diagnostics,
+          'migration.invalid-step',
+          `/steps/${index}`,
+          'step entry must be an object',
+        );
+        return;
+      }
       const mapped: Json = {
         id: step.id ?? `strange-step-${index + 1}`,
         action: step.action ?? step.type,
@@ -223,21 +281,33 @@ const migrate090to100: Migration = {
       } else if (selector) {
         mapped.target = selectorToTarget(selector, step.nativeId ?? step.native_id);
       }
-      if (step.value !== undefined)
-        mapped.params = { ...(mapped.params as Json), value: step.value };
-      if (step.url !== undefined)
-        mapped.params = { ...(mapped.params as Json), app_id: scope?.value, url: step.url };
-      if (step.condition !== undefined)
-        mapped.params = { ...(mapped.params as Json), condition: step.condition };
-      if (step.outputVariable !== undefined) {
-        mapped.params = { ...(mapped.params as Json), output_variable: step.outputVariable };
+      let params: Json | undefined;
+      if (step.params !== undefined) {
+        if (isPlainObject(step.params)) {
+          params = { ...step.params };
+        } else {
+          error(
+            diagnostics,
+            'migration.invalid-params',
+            `/steps/${index}/params`,
+            'step.params must be an object',
+          );
+        }
       }
+      if (step.value !== undefined) params = { ...(params ?? {}), value: step.value };
+      if (step.url !== undefined)
+        params = { ...(params ?? {}), app_id: scope?.value, url: step.url };
+      if (step.condition !== undefined) params = { ...(params ?? {}), condition: step.condition };
+      if (step.outputVariable !== undefined) {
+        params = { ...(params ?? {}), output_variable: step.outputVariable };
+      }
+      if (params !== undefined) mapped.params = params;
       if (step.preconditions !== undefined) mapped.preconditions = step.preconditions;
       if (step.postcondition !== undefined) mapped.postconditions = [step.postcondition];
       if (step.postconditions !== undefined) mapped.postconditions = step.postconditions;
       const timeout = step.timeout_ms ?? step.timeout;
       if (timeout !== undefined) mapped.timeout_ms = timeout;
-      const retry = (step.retry as Json | undefined) ?? undefined;
+      const retry = isPlainObject(step.retry) ? step.retry : undefined;
       if (retry) mapped.retry = retry;
       const retries = step.retryCount ?? step.retry_count;
       if (retries !== undefined)
@@ -251,9 +321,6 @@ const migrate090to100: Migration = {
       if (step.evidence_policy !== undefined) mapped.evidence_policy = step.evidence_policy;
       if (step.compensation_step_id !== undefined)
         mapped.compensation_step_id = step.compensation_step_id;
-      if (mapped.params === undefined && typeof step.params === 'object' && step.params !== null) {
-        mapped.params = step.params;
-      }
       if (mapped.params === undefined) {
         if (mapped.action === 'click' || mapped.action === 'activate') mapped.params = {};
         if (mapped.action === 'end') mapped.params = { status: 'success' };
@@ -263,9 +330,15 @@ const migrate090to100: Migration = {
             ...(step.url !== undefined ? { url: step.url } : {}),
           };
         }
+      } else if (mapped.action === 'launch' && isPlainObject(mapped.params)) {
+        const launchParams = mapped.params;
+        if (launchParams.app_id === undefined && scope?.value !== undefined) {
+          launchParams.app_id = scope.value;
+        }
       }
-      return mapped;
+      steps.push(mapped);
     });
+    out.steps = steps;
 
     const known = new Set([
       'schemaVersion',

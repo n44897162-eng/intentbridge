@@ -118,6 +118,26 @@ export class PlaywrightDriver implements BrowserDriver {
       switch (request.action) {
         case 'launch': {
           const url = String(request.params.url ?? this.options.appScope);
+          try {
+            const parsed = new URL(url);
+            if (
+              parsed.origin.toLowerCase() !==
+              this.options.appScope.trim().replace(/\/+$/, '').toLowerCase()
+            ) {
+              return errorResult(
+                'UNSAFE_FLOW',
+                'launch URL origin does not match the flow app scope',
+              );
+            }
+          } catch {
+            return errorResult('INVALID_IR', 'launch URL is invalid');
+          }
+          if (request.params.app_id !== undefined) {
+            const appId = String(request.params.app_id).trim().replace(/\/+$/, '').toLowerCase();
+            if (appId !== this.options.appScope.trim().replace(/\/+$/, '').toLowerCase()) {
+              return errorResult('UNSAFE_FLOW', 'launch app_id does not match the flow app scope');
+            }
+          }
           await this.page.goto(url, { waitUntil: 'domcontentloaded', timeout: 20_000 });
           await this.page.waitForLoadState('load', { timeout: 20_000 }).catch(() => {});
           await this.page.evaluate(installHelpersInPage).catch(() => {});
@@ -148,14 +168,43 @@ export class PlaywrightDriver implements BrowserDriver {
             return true;
           });
           if (!editable) return errorResult('PRECONDITION_FAILED', 'target is not editable');
+          const clearFirst = request.params.clear_first !== false;
+          const existing = clearFirst
+            ? ''
+            : await locator.evaluate((element) => {
+                const node = element as HTMLInputElement | HTMLTextAreaElement;
+                if (node.isContentEditable) return (element as HTMLElement).textContent ?? '';
+                return typeof node.value === 'string' ? node.value : '';
+              });
+          const nextValue = `${existing}${value}`;
           if (Number(request.params.typing_delay_ms ?? 0) > 0) {
-            await locator.fill('');
+            if (clearFirst) {
+              await locator.fill('');
+            } else {
+              await locator.evaluate((element) => {
+                const node = element as HTMLInputElement | HTMLTextAreaElement;
+                if (node.isContentEditable) {
+                  const range = document.createRange();
+                  range.selectNodeContents(element);
+                  range.collapse(false);
+                  const selection = window.getSelection();
+                  selection?.removeAllRanges();
+                  selection?.addRange(range);
+                  return;
+                }
+                node.focus();
+                if (typeof node.setSelectionRange === 'function') {
+                  const length = node.value.length;
+                  node.setSelectionRange(length, length);
+                }
+              });
+            }
             await locator.pressSequentially(value, {
               delay: Number(request.params.typing_delay_ms),
               timeout,
             });
           } else {
-            await locator.fill(value, { timeout });
+            await locator.fill(nextValue, { timeout });
           }
           if (request.params.submit === true) await locator.press('Enter', { timeout });
           return {};
@@ -275,6 +324,7 @@ export class PlaywrightDriver implements BrowserDriver {
     stepId: string;
     rect: { x: number; y: number; w: number; h: number };
     maskSelectors?: string[];
+    maskText?: boolean;
     label?: string;
     framePath?: string[];
   }): Promise<{ path: string; sha256: string; width: number; height: number } | null> {
@@ -295,9 +345,64 @@ export class PlaywrightDriver implements BrowserDriver {
     const width = Math.min(viewport.w, Math.ceil(options.rect.w + padding * 2));
     const height = Math.min(viewport.h, Math.ceil(options.rect.h + padding * 2));
     if (width < 2 || height < 2) return null;
-    const masks = [...(options.maskSelectors ?? []), 'input[type="password"]']
-      .map((selector) => this.page.locator(selector))
-      .slice(0, 8);
+    const userSelectors = Array.from(
+      new Set((options.maskSelectors ?? []).map((selector) => selector.trim()).filter(Boolean)),
+    ).slice(0, 8);
+    const sensitiveSelectors = [
+      'input[type="password"]',
+      'input[autocomplete="one-time-code"]',
+      'input[autocomplete*="password" i]',
+      'textarea[autocomplete*="password" i]',
+      '[aria-label*="password" i]',
+      '[aria-label*="passcode" i]',
+      '[aria-label*="otp" i]',
+      '[aria-label*="one-time" i]',
+      '[aria-label*="密码"]',
+      '[aria-label*="验证码"]',
+    ];
+    const textSelectors =
+      options.maskText !== false
+        ? [
+            'h1',
+            'h2',
+            'h3',
+            'h4',
+            'h5',
+            'h6',
+            'p',
+            'span',
+            'label',
+            'li',
+            'td',
+            'th',
+            'dt',
+            'dd',
+            'a',
+            'button',
+            'strong',
+            'em',
+            'small',
+            'code',
+            'pre',
+            'blockquote',
+            'input',
+            'textarea',
+            'select',
+            '[contenteditable="true"]',
+          ]
+        : [];
+    const selectors = Array.from(
+      new Set([...userSelectors, ...sensitiveSelectors, ...textSelectors]),
+    );
+    const masks: Locator[] = [];
+    for (const selector of selectors) {
+      try {
+        const locator = this.page.locator(selector);
+        if ((await locator.count()) > 0) masks.push(locator);
+      } catch {
+        /* ignore invalid selectors */
+      }
+    }
     const buffer = await this.page.screenshot({
       type: 'png',
       clip: { x, y, width, height },

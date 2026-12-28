@@ -299,14 +299,18 @@ fn context_status(expected: Option<&str>, candidate: &Candidate) -> (f64, bool) 
 }
 
 fn auto_gate(evidence: &Evidence, config: &AnchorConfig) -> Result<(), ConfirmReason> {
-    let visual_only = evidence.native == 0.0 && evidence.semantic < 0.15;
-    if visual_only && !config.allow_visual_only_auto {
-        return Err(ConfirmReason::VisualOnly);
+    let visual_only = evidence.native == 0.0 && evidence.semantic < config.min_semantic_score;
+    if visual_only {
+        return if config.allow_visual_only_auto {
+            Ok(())
+        } else {
+            Err(ConfirmReason::VisualOnly)
+        };
     }
     if config.strict {
         if evidence.native > 0.0
             && evidence.semantic >= config.min_semantic_for_native_auto
-            && evidence.structure >= 0.0
+            && evidence.structure > 0.0
         {
             return Ok(());
         }
@@ -318,7 +322,11 @@ fn auto_gate(evidence: &Evidence, config: &AnchorConfig) -> Result<(), ConfirmRe
     if evidence.semantic >= 0.70 && evidence.structure >= 0.60 {
         return Ok(());
     }
-    if evidence.semantic >= 0.80 && evidence.structure >= 0.40 && evidence.visual >= 0.70 {
+    if evidence.semantic >= 0.80
+        && evidence.structure >= 0.40
+        && evidence.visual >= 0.70
+        && config.allow_visual_only_auto
+    {
         return Ok(());
     }
     if evidence.native > 0.0 && evidence.semantic < config.min_semantic_for_native_auto {
@@ -592,6 +600,49 @@ mod tests {
             ranking.decision,
             Decision::Confirm(ConfirmReason::VisualOnly)
         );
+    }
+
+    #[test]
+    fn visual_assisted_auto_requires_explicit_opt_in() {
+        let mut target = target_semantic_only();
+        target.anchors.structure = Some(StructureAnchor {
+            path: Some(vec!["a".into(), "b".into()]),
+            ..Default::default()
+        });
+        target.anchors.visual = Some(VisualAnchor {
+            dhash: Some("ffffffffffffffff".into()),
+            ..Default::default()
+        });
+        let mut cand = candidate("c1", "提交", "submit-btn");
+        cand.structure = Some(CandidateStructure {
+            path: Some(vec!["x".into(), "b".into()]),
+            ..Default::default()
+        });
+        cand.visual = Some(CandidateVisual {
+            dhash: Some("ffffffffffffffff".into()),
+            ..Default::default()
+        });
+        let default_ranking = rank(
+            &target,
+            &AnchorConfig::default(),
+            Some("https://app.example.test"),
+            &[cand.clone()],
+        );
+        assert_eq!(
+            default_ranking.decision,
+            Decision::Confirm(ConfirmReason::LowConfidence)
+        );
+        let permissive = AnchorConfig {
+            allow_visual_only_auto: true,
+            ..AnchorConfig::default()
+        };
+        let permissive_ranking = rank(
+            &target,
+            &permissive,
+            Some("https://app.example.test"),
+            &[cand],
+        );
+        assert_eq!(permissive_ranking.decision, Decision::Auto);
     }
 
     #[test]

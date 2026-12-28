@@ -46,22 +46,39 @@ export function installHelpersInPage(): void {
   if (root.__ibHelpers && root.__ibHelpers.version === 1) return;
 
   let lastMutation = performance.now();
-  try {
-    new MutationObserver((mutations) => {
-      // Our own candidate markers must not count as application changes.
-      const meaningful = mutations.some(
-        (mutation) =>
-          mutation.type !== 'attributes' || !(mutation.attributeName ?? '').startsWith('data-ib-'),
-      );
-      if (meaningful) lastMutation = performance.now();
-    }).observe(document.documentElement, {
-      subtree: true,
-      childList: true,
-      attributes: true,
-      characterData: true,
-    });
-  } catch {
-    /* document may not be ready; stability falls back to 0 */
+  let observerInstalled = false;
+  const installObserver = (): void => {
+    if (observerInstalled) return;
+    const target = document.documentElement ?? document;
+    if (!target) return;
+    try {
+      new MutationObserver((mutations) => {
+        // Our own candidate markers must not count as application changes.
+        const meaningful = mutations.some(
+          (mutation) =>
+            mutation.type !== 'attributes' ||
+            !(mutation.attributeName ?? '').startsWith('data-ib-'),
+        );
+        if (meaningful) lastMutation = performance.now();
+      }).observe(target, {
+        subtree: true,
+        childList: true,
+        attributes: true,
+        characterData: true,
+      });
+      observerInstalled = true;
+      lastMutation = performance.now();
+    } catch {
+      /* document may not be ready; retry after DOMContentLoaded */
+    }
+  };
+  installObserver();
+  if (!observerInstalled) {
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', installObserver, { once: true });
+    } else {
+      window.setTimeout(installObserver, 0);
+    }
   }
 
   const KEEP_TAGS = new Set([
@@ -362,12 +379,20 @@ export function installHelpersInPage(): void {
         sibling_count: sibling.count,
       },
       visual: {
-        norm_rect: {
-          x: rect.left / Math.max(1, viewport.w),
-          y: rect.top / Math.max(1, viewport.h),
-          w: rect.width / Math.max(1, viewport.w),
-          h: rect.height / Math.max(1, viewport.h),
-        },
+        norm_rect: (() => {
+          const clamp01 = (value: number): number =>
+            Math.min(1, Math.max(0, Number.isFinite(value) ? value : 0));
+          const nx = clamp01(rect.left / Math.max(1, viewport.w));
+          const ny = clamp01(rect.top / Math.max(1, viewport.h));
+          const nw = clamp01(rect.width / Math.max(1, viewport.w));
+          const nh = clamp01(rect.height / Math.max(1, viewport.h));
+          return {
+            x: nx,
+            y: ny,
+            w: Math.min(nw, 1 - nx),
+            h: Math.min(nh, 1 - ny),
+          };
+        })(),
         viewport,
         device_scale: window.devicePixelRatio || 1,
       },
@@ -500,191 +525,42 @@ export function installHelpersInPage(): void {
     snapshot,
     candidateFor,
     clearMarkers,
-    stableMs: () => Math.max(0, performance.now() - lastMutation),
+    stableMs: () => (observerInstalled ? Math.max(0, performance.now() - lastMutation) : 0),
   };
-  try {
-    if (window.sessionStorage.getItem('__ibRecorderState')) installRecorderInPage();
-  } catch {
-    /* storage can be unavailable in sandboxed documents */
-  }
 }
 
-export function installRecorderInPage(options: { reset?: boolean } = {}): void {
+export interface RecorderState {
+  version: 1;
+  active: boolean;
+  events: RecorderEvent[];
+  warnings: string[];
+  started_at_wall: number;
+}
+
+export function installRecorderInPage(
+  options: { reset?: boolean; restore?: RecorderState; restoreOnly?: boolean } = {},
+): void {
   const root = window as unknown as Record<string, any>;
 
-  function installRecorderListeners(root: Record<string, any>): void {
-    if (root.__ibRecorderListeners) return;
-    const record = (type: 'click' | 'input' | 'select', target: Element | null): void => {
-      const recorder = root.__ibRecorder;
-      const helpers = root.__ibHelpers;
-      if (!recorder?.active || !target) return;
-      if (recorder.events.length >= 200) {
-        recorder.warnings.push('recording event limit reached; recording paused');
-        recorder.active = false;
-        return;
-      }
-      const isPassword = (() => {
-        if (!(target instanceof HTMLInputElement)) return false;
-        const type = (target.type || '').toLowerCase();
-        return (
-          type === 'password' ||
-          (target.getAttribute('autocomplete') ?? '').toLowerCase().includes('password')
-        );
-      })();
-      if (isPassword) recorder.warnings.push('password-like field was not recorded');
-      let candidate: PageCandidate;
+  const notifyBridge = (message: Record<string, unknown>): Promise<any> | null => {
+    const host = root.__ibHostRecorder;
+    if (typeof host === 'function') {
       try {
-        candidate = helpers.candidateFor(target, true) as PageCandidate;
+        return Promise.resolve(host(message));
       } catch {
-        recorder.warnings.push('could not snapshot an event target');
-        return;
+        return null;
       }
-      const value =
-        (type === 'input' || type === 'select') &&
-        !isPassword &&
-        (target as HTMLInputElement).value !== undefined
-          ? String((target as HTMLInputElement).value)
-          : undefined;
-      const event: RecorderEvent = {
-        type,
-        candidate,
-        ...(value !== undefined ? { value } : {}),
-        password: isPassword,
-        url: location.href,
-        title: document.title,
-        taken_at: performance.now() - recorder.started_at,
-      };
-      recorder.events.push(event);
+    }
+    const chromeApi = (globalThis as any).chrome;
+    if (chromeApi?.runtime?.sendMessage) {
       try {
-        window.sessionStorage.setItem(
-          '__ibRecorderState',
-          JSON.stringify({
-            version: 1,
-            active: recorder.active,
-            events: recorder.events,
-            warnings: recorder.warnings,
-            started_at_wall: Date.now() - (performance.now() - recorder.started_at),
-          }),
-        );
+        return Promise.resolve(chromeApi.runtime.sendMessage(message));
       } catch {
-        /* ignore */
+        return null;
       }
-      const captureAfter = (recorded: RecorderEvent): void => {
-        window.setTimeout(() => {
-          try {
-            const afterSnapshot = helpers.snapshot({ max: 400 });
-            recorded.after = {
-              url: location.href,
-              testIds: afterSnapshot.candidates
-                .map((item: PageCandidate) => item.semantic?.test_id)
-                .filter((item: string | undefined): item is string => Boolean(item)),
-              candidates_by_testid: Object.fromEntries(
-                afterSnapshot.candidates
-                  .filter((item: PageCandidate) => item.semantic?.test_id)
-                  .map((item: PageCandidate) => [item.semantic!.test_id!, item]),
-              ),
-            };
-            try {
-              window.sessionStorage.setItem(
-                '__ibRecorderState',
-                JSON.stringify({
-                  version: 1,
-                  active: recorder.active,
-                  events: recorder.events,
-                  warnings: recorder.warnings,
-                  started_at_wall: Date.now() - (performance.now() - recorder.started_at),
-                }),
-              );
-            } catch {
-              /* ignore */
-            }
-          } catch {
-            /* snapshot failure is non-fatal */
-          }
-        }, 320);
-      };
-      captureAfter(event);
-    };
-    root.__ibRecorderListeners = {
-      click: (event: Event) => record('click', event.target as Element),
-      change: (event: Event) => {
-        const target = event.target as Element;
-        if (target instanceof HTMLSelectElement) {
-          record('select', target);
-          return;
-        }
-        if (
-          target instanceof HTMLInputElement &&
-          (target.type === 'checkbox' || target.type === 'radio')
-        ) {
-          return;
-        }
-        record('input', target);
-      },
-    };
-    window.addEventListener('click', root.__ibRecorderListeners.click, true);
-    window.addEventListener('change', root.__ibRecorderListeners.change, true);
-  }
-
-  if (root.__ibRecorder) return;
-  const helpers = root.__ibHelpers;
-  if (!helpers) throw new Error('snapshot helpers must be installed before the recorder');
-  const STORAGE_KEY = '__ibRecorderState';
-  if (options.reset) {
-    try {
-      window.sessionStorage.removeItem(STORAGE_KEY);
-    } catch {
-      /* ignore */
     }
-  }
-  let restored: Record<string, any> | null = null;
-  if (!options.reset) {
-    try {
-      restored = JSON.parse(window.sessionStorage.getItem(STORAGE_KEY) ?? 'null') as Record<
-        string,
-        any
-      > | null;
-    } catch {
-      restored = null;
-    }
-  }
-  if (restored?.active && Array.isArray(restored.events)) {
-    const elapsed = Date.now() - Number(restored.started_at_wall ?? Date.now());
-    root.__ibRecorder = {
-      ...restored,
-      active: true,
-      started_at: performance.now() - Math.max(0, elapsed),
-    };
-    installRecorderListeners(root);
-    return;
-  }
-
-  const recorder = {
-    version: 1,
-    active: true,
-    events: [] as RecorderEvent[],
-    started_at: performance.now(),
-    warnings: [] as string[],
+    return null;
   };
-  root.__ibRecorder = recorder;
-
-  const persist = (): void => {
-    try {
-      window.sessionStorage.setItem(
-        STORAGE_KEY,
-        JSON.stringify({
-          version: 1,
-          active: recorder.active,
-          events: recorder.events,
-          warnings: recorder.warnings,
-          started_at_wall: Date.now() - (performance.now() - recorder.started_at),
-        }),
-      );
-    } catch {
-      // Quota errors must not break the page; events stay in memory.
-    }
-  };
-  persist();
 
   const isPasswordField = (element: Element): boolean => {
     if (!(element instanceof HTMLInputElement)) return false;
@@ -698,9 +574,27 @@ export function installRecorderInPage(options: { reset?: boolean } = {}): void {
     );
   };
 
+  const serialize = (recorder: Record<string, any>): RecorderState => ({
+    version: 1,
+    active: Boolean(recorder.active),
+    events: (recorder.events ?? []) as RecorderEvent[],
+    warnings: (recorder.warnings ?? []) as string[],
+    started_at_wall:
+      Date.now() - (performance.now() - Number(recorder.started_at ?? performance.now())),
+  });
+
+  const persist = (): void => {
+    const recorder = root.__ibRecorder;
+    if (!recorder) return;
+    void notifyBridge({ type: 'ib:recorder-state', op: 'save', state: serialize(recorder) });
+  };
+
   const captureAfter = (event: RecorderEvent): void => {
-    window.setTimeout(() => {
+    const timer = window.setTimeout(() => {
+      const recorder = root.__ibRecorder;
+      if (!recorder) return;
       try {
+        const helpers = root.__ibHelpers;
         const snap = helpers.snapshot({ max: 300 }) as SnapshotResult;
         const testIds: string[] = [];
         const candidatesByTestId: Record<string, PageCandidate> = {};
@@ -712,23 +606,28 @@ export function installRecorderInPage(options: { reset?: boolean } = {}): void {
           }
         }
         event.after = { url: snap.url, testIds, candidates_by_testid: candidatesByTestId };
+        persist();
       } catch (error) {
         recorder.warnings.push(`after-snapshot failed: ${String(error)}`);
+        persist();
       }
     }, 320);
+    if (!Array.isArray(root.__ibRecorderTimers)) root.__ibRecorderTimers = [];
+    root.__ibRecorderTimers.push(timer);
   };
 
   const record = (type: 'click' | 'input' | 'select', target: Element | null): void => {
-    if (!recorder.active || !target) return;
+    const recorder = root.__ibRecorder;
+    const helpers = root.__ibHelpers;
+    if (!recorder?.active || !target) return;
     if (recorder.events.length >= 200) {
       recorder.warnings.push('recording event limit reached; recording paused');
       recorder.active = false;
+      persist();
       return;
     }
     const password = isPasswordField(target);
-    if (password) {
-      recorder.warnings.push('password-like field was not recorded');
-    }
+    if (password) recorder.warnings.push('password-like field was not recorded');
     let candidate: PageCandidate;
     try {
       candidate = helpers.candidateFor(target, true) as PageCandidate;
@@ -756,9 +655,103 @@ export function installRecorderInPage(options: { reset?: boolean } = {}): void {
     captureAfter(event);
   };
 
+  const installRecorderListeners = (scope: Record<string, any>): void => {
+    if (scope.__ibRecorderListeners) return;
+    scope.__ibRecorderListeners = {
+      click: (event: Event) => record('click', event.target as Element),
+      change: (event: Event) => {
+        const target = event.target as Element;
+        if (target instanceof HTMLSelectElement) {
+          record('select', target);
+          return;
+        }
+        if (
+          target instanceof HTMLInputElement &&
+          (target.type === 'checkbox' || target.type === 'radio')
+        ) {
+          return;
+        }
+        record('input', target);
+      },
+    };
+    window.addEventListener('click', scope.__ibRecorderListeners.click, true);
+    window.addEventListener('change', scope.__ibRecorderListeners.change, true);
+  };
+
+  const teardown = (): void => {
+    const existing = root.__ibRecorder;
+    if (existing) existing.active = false;
+    if (root.__ibRecorderListeners) {
+      window.removeEventListener('click', root.__ibRecorderListeners.click, true);
+      window.removeEventListener('change', root.__ibRecorderListeners.change, true);
+      delete root.__ibRecorderListeners;
+    }
+    if (root.__ibPersist) {
+      window.removeEventListener('pagehide', root.__ibPersist);
+      delete root.__ibPersist;
+    }
+    if (Array.isArray(root.__ibRecorderTimers)) {
+      for (const timer of root.__ibRecorderTimers) window.clearTimeout(timer);
+      delete root.__ibRecorderTimers;
+    }
+    delete root.__ibRecorder;
+  };
+
+  if (root.__ibRecorder) {
+    if (!options.reset) return;
+    teardown();
+  }
+  if (options.reset) {
+    void notifyBridge({ type: 'ib:recorder-state', op: 'reset' });
+  }
+
+  const restoreState = (state: RecorderState | null | undefined): boolean => {
+    if (!state?.active || !Array.isArray(state.events)) return false;
+    const elapsed = Date.now() - Number(state.started_at_wall ?? Date.now());
+    root.__ibRecorder = {
+      version: 1,
+      active: true,
+      events: state.events,
+      warnings: Array.isArray(state.warnings) ? state.warnings : [],
+      started_at: performance.now() - Math.max(0, elapsed),
+    };
+    installRecorderListeners(root);
+    root.__ibPersist = persist;
+    window.addEventListener('pagehide', persist);
+    return true;
+  };
+
+  if (options.restore && restoreState(options.restore)) return;
+  if (options.restoreOnly) {
+    const pending = notifyBridge({ type: 'ib:recorder-state', op: 'load' });
+    if (pending) {
+      void pending
+        .then((reply: any) => {
+          const state = reply?.recording ?? reply?.state ?? reply;
+          if (!root.__ibRecorder && state?.active && Array.isArray(state.events)) {
+            restoreState(state as RecorderState);
+          }
+        })
+        .catch(() => undefined);
+    }
+    return;
+  }
+
+  const helpers = root.__ibHelpers;
+  if (!helpers) throw new Error('snapshot helpers must be installed before the recorder');
+
+  const recorder = {
+    version: 1,
+    active: true,
+    events: [] as RecorderEvent[],
+    started_at: performance.now(),
+    warnings: [] as string[],
+  };
+  root.__ibRecorder = recorder;
   installRecorderListeners(root);
   root.__ibPersist = persist;
   window.addEventListener('pagehide', persist);
+  persist();
 }
 
 export async function stopRecorderInPage(): Promise<{
@@ -768,22 +761,49 @@ export async function stopRecorderInPage(): Promise<{
   stopped_at: number;
 }> {
   const root = window as unknown as Record<string, any>;
+  const notifyBridge = (message: Record<string, unknown>): Promise<any> | null => {
+    const host = root.__ibHostRecorder;
+    if (typeof host === 'function') {
+      try {
+        return Promise.resolve(host(message));
+      } catch {
+        return null;
+      }
+    }
+    const chromeApi = (globalThis as any).chrome;
+    if (chromeApi?.runtime?.sendMessage) {
+      try {
+        return Promise.resolve(chromeApi.runtime.sendMessage(message));
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  };
   let recorder = root.__ibRecorder;
   if (!recorder) {
-    try {
-      const stored = JSON.parse(
-        window.sessionStorage.getItem('__ibRecorderState') ?? 'null',
-      ) as Record<string, any> | null;
-      if (stored?.active && Array.isArray(stored.events)) {
-        recorder = { ...stored, active: false };
+    const pending = notifyBridge({ type: 'ib:recorder-state', op: 'load' });
+    if (pending) {
+      try {
+        const reply: any = await pending;
+        const state = reply?.recording ?? reply?.state ?? reply;
+        if (state?.active && Array.isArray(state.events)) {
+          recorder = {
+            version: 1,
+            active: false,
+            events: state.events,
+            warnings: Array.isArray(state.warnings) ? state.warnings : [],
+            started_at:
+              performance.now() -
+              Math.max(0, Date.now() - Number(state.started_at_wall ?? Date.now())),
+          };
+        }
+      } catch {
+        /* ignore */
       }
-    } catch {
-      /* ignore */
     }
   }
   if (!recorder) throw new Error('no active recorder');
-  // Flush a still-focused field while listeners are still active so its final
-  // change is part of the recording.
   try {
     (document.activeElement as HTMLElement | null)?.blur();
     await new Promise((resolve) => window.setTimeout(resolve, 0));
@@ -800,32 +820,17 @@ export async function stopRecorderInPage(): Promise<{
     window.removeEventListener('pagehide', root.__ibPersist);
     delete root.__ibPersist;
   }
-  // Allow the last after-snapshots to settle without blocking the page.
   await new Promise((resolve) => window.setTimeout(resolve, 420));
+  if (Array.isArray(root.__ibRecorderTimers)) {
+    for (const timer of root.__ibRecorderTimers) window.clearTimeout(timer);
+    delete root.__ibRecorderTimers;
+  }
   const result = {
     events: recorder.events as RecorderEvent[],
     warnings: (recorder.warnings ?? []) as string[],
     started_at: recorder.started_at as number,
     stopped_at: performance.now(),
   };
-  // Read the final events from storage as well: the page may have navigated
-  // since the in-memory recorder was created.
-  try {
-    const stored = JSON.parse(
-      window.sessionStorage.getItem('__ibRecorderState') ?? 'null',
-    ) as Record<string, any> | null;
-    if (
-      stored?.active &&
-      Array.isArray(stored.events) &&
-      stored.events.length > result.events.length
-    ) {
-      result.events = stored.events as RecorderEvent[];
-      result.warnings = (stored.warnings ?? result.warnings) as string[];
-    }
-    window.sessionStorage.removeItem('__ibRecorderState');
-  } catch {
-    /* ignore */
-  }
   delete root.__ibRecorder;
   return result;
 }

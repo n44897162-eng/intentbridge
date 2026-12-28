@@ -96,6 +96,32 @@ describe('TS and Rust IR validation parity', () => {
     noEnd.steps = noEnd.steps.filter((step) => step.action !== 'end');
     cases.push({ name: 'missing end', flow: noEnd, execution: true });
 
+    const loopbackLookalike = clone(web);
+    loopbackLookalike.app_scope = { kind: 'web-origin', value: 'http://localhost.evil.com' };
+    (loopbackLookalike.steps[0]!.params as { app_id?: string; url?: string }).app_id =
+      'http://localhost.evil.com';
+    (loopbackLookalike.steps[0]!.params as { app_id?: string; url?: string }).url =
+      'http://localhost.evil.com/';
+    cases.push({ name: 'loopback lookalike', flow: loopbackLookalike });
+
+    const launchOrigin = clone(web);
+    (launchOrigin.steps[0]!.params as { url?: string }).url = 'https://evil.example/';
+    cases.push({ name: 'launch origin mismatch', flow: launchOrigin });
+
+    const launchAppId = clone(web);
+    (launchAppId.steps[0]!.params as { app_id?: string }).app_id = 'https://evil.example';
+    cases.push({ name: 'launch app_id mismatch', flow: launchAppId });
+
+    const defaultsMask = clone(web);
+    defaultsMask.defaults = { evidence_policy: { mask_text: false } };
+    defaultsMask.steps[2]!.risk = 'sensitive';
+    cases.push({ name: 'defaults mask_text false', flow: defaultsMask });
+
+    const secretInput = clone(web);
+    secretInput.defaults = { evidence_policy: { mask_text: false } };
+    (secretInput.steps[1]!.params as { value: string }).value = 'secret://bank-pin';
+    cases.push({ name: 'secret input with defaults mask_text false', flow: secretInput });
+
     for (const testCase of cases) {
       const ts = tsVerdict(testCase.flow, testCase.execution === true);
       const rust = await rustVerdict(testCase.flow, testCase.execution === true);

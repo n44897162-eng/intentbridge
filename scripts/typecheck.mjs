@@ -3,6 +3,7 @@ import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 
 const root = resolve(import.meta.dirname, '..');
+const tsc = resolve(root, 'node_modules/typescript/bin/tsc');
 const projects = [
   'packages/protocol',
   'packages/engine-wasm',
@@ -17,7 +18,7 @@ let failed = false;
 for (const project of projects) {
   const config = resolve(root, project, 'tsconfig.json');
   if (!existsSync(config)) continue;
-  const result = spawnSync(resolve(root, 'node_modules/.bin/tsc'), ['-p', config, '--noEmit'], {
+  const result = spawnSync(process.execPath, [tsc, '-p', config, '--noEmit'], {
     cwd: root,
     stdio: 'inherit',
   });

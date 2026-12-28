@@ -88,16 +88,27 @@ class ApiError extends Error {
   }
 }
 
+const SECRET_REF_RE = /^secret:\/\/[a-z][a-z0-9._-]{0,63}$/;
+
+function containsSecretRef(value: unknown): boolean {
+  if (typeof value === 'string') return SECRET_REF_RE.test(value);
+  if (Array.isArray(value)) return value.some(containsSecretRef);
+  if (value && typeof value === 'object') {
+    return Object.values(value as Record<string, unknown>).some(containsSecretRef);
+  }
+  return false;
+}
+
 function resolveToken(): string {
   const url = new URL(location.href);
   const fromUrl = url.searchParams.get('token');
   if (fromUrl) {
-    localStorage.setItem('ib-token', fromUrl);
+    sessionStorage.setItem('ib-token', fromUrl);
     url.searchParams.delete('token');
     history.replaceState({}, '', `${url.pathname}${url.hash}`);
     return fromUrl;
   }
-  return localStorage.getItem('ib-token') ?? '';
+  return sessionStorage.getItem('ib-token') ?? '';
 }
 
 class Api {
@@ -622,10 +633,21 @@ async function flowView(flowId: string, generation: number): Promise<HTMLElement
     const url = URL.createObjectURL(blob);
     const anchor = h('a', { href: url, download: filename });
     anchor.click();
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
-  const exportPlain = (): void => download(`${current.flow_id}.json`, current);
+  const exportPlain = (): void => {
+    if (containsSecretRef(current)) {
+      const confirmed = window.confirm(
+        '该流程包含 secret:// 密钥引用，明文导出会暴露密钥别名与流程结构。建议使用加密导出。仍要明文导出吗？',
+      );
+      if (!confirmed) {
+        void exportEncrypted();
+        return;
+      }
+    }
+    download(`${current.flow_id}.json`, current);
+  };
   const exportEncrypted = async (): Promise<void> => {
     const passphrase = window.prompt('设置导出口令（至少 8 位，不会保存）');
     if (!passphrase || passphrase.length < 8) {
@@ -1345,14 +1367,8 @@ function permissionsTab(flow: Flow, save: () => Promise<unknown>): HTMLElement {
     h(
       'div',
       { className: 'form-grid' },
-      field(
-        '平台',
-        textInput(flow.platform, () => {}),
-      ),
-      field(
-        '应用范围类型',
-        textInput(scope.kind, () => {}),
-      ),
+      field('平台', h('input', { type: 'text', value: flow.platform, readOnly: true })),
+      field('应用范围类型', h('input', { type: 'text', value: scope.kind, readOnly: true })),
       field(
         '应用范围值',
         textInput(scope.value, (value) => {
@@ -1397,6 +1413,8 @@ function jsonTab(
         async () => {
           try {
             const parsed = JSON.parse(area.value) as Flow;
+            parsed.flow_id = flow.flow_id;
+            parsed.revision = flow.revision;
             draft = parsed;
             await save();
           } catch (error) {
@@ -1413,8 +1431,6 @@ function jsonTab(
 
 function runsTab(flow: Flow): HTMLElement {
   const container = h('div', { className: 'panel' });
-  let autoApprove = false;
-  let pickFirst = false;
   let singleStep = false;
   let startStep = flow.steps[0]?.id ?? '';
   const variableInputs = new Map<string, HTMLInputElement>();
@@ -1461,28 +1477,6 @@ function runsTab(flow: Flow): HTMLElement {
         h('input', {
           type: 'checkbox',
           onChange: (event: Event) => {
-            autoApprove = (event.target as HTMLInputElement).checked;
-          },
-        }),
-        h('span', {}, '自动批准 sensitive 步骤'),
-      ),
-      h(
-        'label',
-        { className: 'check' },
-        h('input', {
-          type: 'checkbox',
-          onChange: (event: Event) => {
-            pickFirst = (event.target as HTMLInputElement).checked;
-          },
-        }),
-        h('span', {}, '歧义时选第一个候选（仅测试）'),
-      ),
-      h(
-        'label',
-        { className: 'check' },
-        h('input', {
-          type: 'checkbox',
-          onChange: (event: Event) => {
             singleStep = (event.target as HTMLInputElement).checked;
           },
         }),
@@ -1502,8 +1496,6 @@ function runsTab(flow: Flow): HTMLElement {
             }
             const response = await api.post<{ run_id: string }>(`/flows/${flow.flow_id}/runs`, {
               variables,
-              auto_approve: autoApprove,
-              pick: pickFirst ? 'first' : 'none',
               start_step_id: startStep || undefined,
               single_step: singleStep,
               trigger: 'trial',

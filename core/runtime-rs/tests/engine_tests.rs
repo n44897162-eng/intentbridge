@@ -1496,3 +1496,166 @@ fn validator_accepts_fixture_and_rejects_secret_placement() {
     .iter()
     .any(|issue| issue.severity == "error"));
 }
+
+#[test]
+fn scroll_boundary_met_evaluates_postconditions() {
+    let mut flow = golden();
+    flow["permissions"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("scroll"));
+    flow["steps"] = json!([
+        flow["steps"][0].clone(),
+        {
+            "id": "scroll",
+            "action": "scroll",
+            "risk": "normal",
+            "target": null,
+            "postconditions": [{
+                "kind": "element-present",
+                "target": { "anchors": { "native_identity": { "kind": "web-test-id", "value": "footer" } } }
+            }],
+            "params": {
+                "direction": "down",
+                "amount": 300,
+                "max_attempts": 3,
+                "boundary_condition": {
+                    "kind": "element-present",
+                    "target": { "anchors": { "native_identity": { "kind": "web-test-id", "value": "footer" } } }
+                }
+            }
+        },
+        { "id": "done", "action": "end", "params": { "status": "success" } }
+    ]);
+    let mut host = Host::new();
+    host.footer_add_after = 1;
+    let result = drive(configured_engine(flow), host);
+    assert_eq!(result.engine.state().as_str(), "SUCCEEDED");
+    let observations = event_payloads(&result.engine, "ObservationRecorded");
+    assert!(observations.iter().any(|payload| {
+        payload["purpose"] == "postcondition" && payload["kind"] == "element-present"
+    }));
+}
+
+#[test]
+fn scroll_postcondition_failure_pauses_outcome_unknown() {
+    let mut flow = golden();
+    flow["permissions"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("scroll"));
+    flow["steps"] = json!([
+        flow["steps"][0].clone(),
+        {
+            "id": "scroll",
+            "action": "scroll",
+            "risk": "normal",
+            "target": null,
+            "timeout_ms": 1000,
+            "postconditions": [{
+                "kind": "element-absent",
+                "target": { "anchors": { "native_identity": { "kind": "web-test-id", "value": "footer" } } }
+            }],
+            "params": {
+                "direction": "down",
+                "amount": 300,
+                "max_attempts": 3,
+                "boundary_condition": {
+                    "kind": "element-present",
+                    "target": { "anchors": { "native_identity": { "kind": "web-test-id", "value": "footer" } } }
+                }
+            }
+        },
+        { "id": "done", "action": "end", "params": { "status": "success" } }
+    ]);
+    let mut host = Host::new();
+    host.footer_add_after = 1;
+    let result = drive(configured_engine(flow), host);
+    assert_eq!(result.engine.state().as_str(), "FAILED");
+    let pauses = event_payloads(&result.engine, "RunPaused");
+    assert!(pauses.iter().any(|payload| {
+        payload["reason"] == "outcome_unknown" && payload["error"]["code"] == "POSTCONDITION_FAILED"
+    }));
+}
+
+#[test]
+fn non_target_postcondition_retry_reevaluates_condition() {
+    let mut flow = golden();
+    flow["steps"] = json!([
+        {
+            "id": "activate",
+            "action": "activate",
+            "risk": "normal",
+            "params": {},
+            "timeout_ms": 1000,
+            "postconditions": [{ "kind": "window-stable", "min_stable_ms": 5000 }]
+        },
+        { "id": "done", "action": "end", "params": { "status": "success" } }
+    ]);
+    let result = drive(configured_engine(flow), Host::new());
+    assert_eq!(result.engine.state().as_str(), "FAILED");
+    assert_eq!(
+        result
+            .host
+            .performed
+            .iter()
+            .filter(|action| action.as_str() == "activate:activate")
+            .count(),
+        1
+    );
+    let failures = event_payloads(&result.engine, "StepFailed");
+    assert_eq!(failures[0]["error"]["code"], "POSTCONDITION_FAILED");
+}
+
+#[test]
+fn failed_mutating_action_preserves_side_effect_flag() {
+    let mut host = Host::new();
+    host.failures.insert("submit".into(), 1);
+    let result = drive(golden_engine(), host);
+    assert_eq!(result.engine.state().as_str(), "FAILED");
+    let finished = event_payloads(&result.engine, "RunFinished");
+    assert_eq!(finished.last().unwrap()["may_have_side_effects"], true);
+}
+
+#[test]
+fn end_step_evaluates_preconditions_before_finishing() {
+    let mut flow = golden();
+    flow["steps"] = json!([
+        {
+            "id": "done",
+            "action": "end",
+            "params": { "status": "success" },
+            "preconditions": [{
+                "kind": "element-present",
+                "target": { "anchors": { "native_identity": { "kind": "web-test-id", "value": "search-submit" } } }
+            }]
+        }
+    ]);
+    let result = drive(configured_engine(flow), Host::new());
+    assert_eq!(result.engine.state().as_str(), "SUCCEEDED");
+    let observations = event_payloads(&result.engine, "ObservationRecorded");
+    assert!(observations
+        .iter()
+        .any(|payload| payload["purpose"] == "precondition"));
+}
+
+#[test]
+fn end_step_precondition_failure_prevents_success() {
+    let mut flow = golden();
+    flow["steps"] = json!([
+        {
+            "id": "done",
+            "action": "end",
+            "params": { "status": "success" },
+            "timeout_ms": 1000,
+            "preconditions": [{
+                "kind": "element-present",
+                "target": { "anchors": { "native_identity": { "kind": "web-test-id", "value": "missing-element" } } }
+            }]
+        }
+    ]);
+    let result = drive(configured_engine(flow), Host::new());
+    assert_eq!(result.engine.state().as_str(), "FAILED");
+    let failures = event_payloads(&result.engine, "StepFailed");
+    assert_eq!(failures[0]["error"]["code"], "PRECONDITION_FAILED");
+}

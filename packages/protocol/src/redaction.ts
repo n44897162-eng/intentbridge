@@ -5,7 +5,7 @@
 import type { JsonObject, JsonValue } from './engine.js';
 
 const SENSITIVE_KEY =
-  /(pass(word|wd)?|secret|token|otp|pin|card|cvv|cvc|ssn|credential|api[-_]?key|auth)/i;
+  /(pass(word|wd)?|secret|token|otp|pin|card|cvv|cvc|ssn|credential|api[-_]?key|auth|text|context)/i;
 const SECRET_REF = /^secret:\/\/[a-z][a-z0-9._-]{0,63}$/;
 const MASK = '«redacted»';
 
@@ -49,7 +49,11 @@ export function redact<T extends JsonValue>(value: T, options: RedactOptions = {
     const out: JsonObject = {};
     for (const [k, v] of Object.entries(node)) {
       const sensitive = SENSITIVE_KEY.test(k) || extra.includes(k.toLowerCase());
-      out[k] = sensitive && typeof v !== 'string' ? MASK : sensitive ? MASK : walk(v, k);
+      if (sensitive) {
+        out[k] = typeof v === 'string' && isSecretRef(v) ? v : MASK;
+      } else {
+        out[k] = walk(v, k);
+      }
     }
     return out;
   };
@@ -60,12 +64,15 @@ export function redact<T extends JsonValue>(value: T, options: RedactOptions = {
 export function previewParams(params: JsonObject): JsonObject {
   const out: JsonObject = {};
   for (const [key, value] of Object.entries(params)) {
+    const sensitive = SENSITIVE_KEY.test(key);
     if (typeof value === 'string') {
       if (isSecretRef(value)) out[key] = value;
-      else if (SENSITIVE_KEY.test(key)) out[key] = MASK;
+      else if (sensitive) out[key] = MASK;
       else out[key] = value.length > 200 ? `${value.slice(0, 200)}…` : value;
+    } else if (sensitive) {
+      out[key] = MASK;
     } else {
-      out[key] = redact(value, { extraKeys: [key] });
+      out[key] = redact(value);
     }
   }
   return out;
