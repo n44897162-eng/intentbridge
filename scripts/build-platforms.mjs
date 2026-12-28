@@ -84,6 +84,10 @@ function buildAndroid() {
   });
   const installed = rustupTargets.stdout ?? '';
   const jniReady = installed.includes('aarch64-linux-android') && existsSync(ndk);
+  if (!jniReady && env.IB_REQUIRE_ANDROID !== '1') {
+    console.log('ANDROID BUILD: NOT_RUN (Rust Android target or NDK missing)');
+    return;
+  }
   if (jniReady) {
     // Never package stale native libraries from an earlier build.
     rmSync(resolve(root, 'apps/android-app/app/src/main/jniLibs'), {

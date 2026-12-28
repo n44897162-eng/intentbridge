@@ -86,4 +86,5 @@ jobs:
       - name: Build native library and APKs
         run: |
           export GRADLE_COMMAND=/opt/gradle/gradle-8.9/bin/gradle
+          export IB_REQUIRE_ANDROID=1
           node scripts/build-platforms.mjs
