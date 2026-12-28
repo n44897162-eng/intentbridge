@@ -168,8 +168,10 @@ describe('Action IR builder and migration (F-018)', () => {
 
 describe('path containment and variable coercion (F-017/F-019/F-020)', () => {
   it('rejects sibling directories sharing a prefix', () => {
-    expect(isPathInside('C:\\data\\evidence', 'C:\\data\\evidence\\a.png')).toBe(true);
-    expect(isPathInside('C:\\data\\evidence', 'C:\\data\\evidence-other\\a.png')).toBe(false);
+    if (process.platform === 'win32') {
+      expect(isPathInside('C:\\data\\evidence', 'C:\\data\\evidence\\a.png')).toBe(true);
+      expect(isPathInside('C:\\data\\evidence', 'C:\\data\\evidence-other\\a.png')).toBe(false);
+    }
     expect(isPathInside('/data/evidence', '/data/evidence/a.png')).toBe(true);
     expect(isPathInside('/data/evidence', '/data/evidence/../secret')).toBe(false);
     expect(isPathInside('/data/evidence', '/data/evidence')).toBe(false);

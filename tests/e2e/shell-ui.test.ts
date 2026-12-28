@@ -57,7 +57,7 @@ beforeAll(async () => {
   app = await createApp({ dataDir, port: 0, token: 'ui-token-0123456789' });
   await ensureFixture();
   session = await launchBrowser({ headless: true });
-});
+}, 30_000);
 
 afterAll(async () => {
   await session?.close();

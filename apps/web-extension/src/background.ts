@@ -875,7 +875,8 @@ chrome.runtime.onMessage.addListener((message: Record<string, unknown>, sender, 
       .catch((error) => sendResponse({ ok: false, error: String((error as Error).message) }));
     return true;
   }
-  if (sender.tab) {
+  const ownPagePrefix = `chrome-extension://${chrome.runtime.id}/`;
+  if (sender.tab && !sender.url?.startsWith(ownPagePrefix)) {
     sendResponse({ ok: false, error: 'privileged message rejected from content script' });
     return false;
   }
