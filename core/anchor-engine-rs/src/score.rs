@@ -708,4 +708,339 @@ mod tests {
             Decision::Confirm(ConfirmReason::LowConfidence)
         );
     }
+
+    #[test]
+    fn wrapper_nesting_and_attribute_churn_recovers_safely() {
+        let target = Target {
+            anchors: Anchors {
+                semantic: Some(SemanticAnchor {
+                    role: Some("button".into()),
+                    name: Some("提交订单".into()),
+                    label: Some("提交订单".into()),
+                    text: Some("提交订单".into()),
+                    ..Default::default()
+                }),
+                structure: Some(StructureAnchor {
+                    path: Some(vec![
+                        "form#checkout".into(),
+                        "div.actions".into(),
+                        "button:nth-of-type(1)".into(),
+                    ]),
+                    parent: Some("div.actions".into()),
+                    container: Some("form#checkout".into()),
+                    sibling_index: Some(0),
+                    sibling_count: Some(2),
+                }),
+                ..Default::default()
+            },
+            fallback_bounds: None,
+            confidence: None,
+        };
+
+        let mut nested = candidate("nested-btn", "提交订单", "rand-attr-9812");
+        nested.semantic = Some(CandidateSemantic {
+            role: Some("button".into()),
+            name: Some("提交订单".into()),
+            label: Some("提交订单".into()),
+            text: Some("提交订单".into()),
+            test_id: Some("rand-attr-9812".into()),
+            ..Default::default()
+        });
+        nested.structure = Some(CandidateStructure {
+            path: Some(vec![
+                "main".into(),
+                "form#checkout".into(),
+                "section.card".into(),
+                "div.wrapper".into(),
+                "div.actions".into(),
+                "button:nth-of-type(1)".into(),
+            ]),
+            parent: Some("div.actions".into()),
+            container: Some("form#checkout".into()),
+            sibling_index: Some(0),
+            sibling_count: Some(2),
+        });
+
+        let mut unrelated = candidate("other-btn", "取消", "cancel-btn");
+        unrelated.structure = Some(CandidateStructure {
+            path: Some(vec![
+                "main".into(),
+                "form#checkout".into(),
+                "div.actions".into(),
+                "button:nth-of-type(2)".into(),
+            ]),
+            parent: Some("div.actions".into()),
+            container: Some("form#checkout".into()),
+            sibling_index: Some(1),
+            sibling_count: Some(2),
+        });
+
+        let ranking = rank(
+            &target,
+            &AnchorConfig::default(),
+            Some("https://app.example.test"),
+            &[unrelated, nested.clone()],
+        );
+        assert_eq!(ranking.decision, Decision::Auto);
+        assert_eq!(ranking.ranked[0].candidate.candidate_id, "nested-btn");
+        assert!(ranking.ranked[0].auto_eligible);
+
+        // When wrapper nesting is combined with parent/container class churn,
+        // the candidate remains rank #1 and eligible but pauses for confirmation.
+        let mut churned = nested;
+        churned.structure = Some(CandidateStructure {
+            path: Some(vec![
+                "main".into(),
+                "div.css-7a2b".into(),
+                "section.css-4c1d".into(),
+                "button:nth-of-type(1)".into(),
+            ]),
+            parent: Some("section.css-4c1d".into()),
+            container: Some("div.css-7a2b".into()),
+            sibling_index: Some(0),
+            sibling_count: Some(2),
+        });
+        let churned_ranking = rank(
+            &target,
+            &AnchorConfig::default(),
+            Some("https://app.example.test"),
+            &[churned],
+        );
+        assert!(churned_ranking.ranked[0].eligible);
+        assert!(!churned_ranking.ranked[0].auto_eligible);
+        assert_eq!(
+            churned_ranking.decision,
+            Decision::Confirm(ConfirmReason::LowConfidence)
+        );
+    }
+
+    #[test]
+    fn partial_text_edit_recovers_without_false_rejection() {
+        let target = Target {
+            anchors: Anchors {
+                semantic: Some(SemanticAnchor {
+                    role: Some("button".into()),
+                    name: Some("Save Draft".into()),
+                    label: Some("Save Draft".into()),
+                    text: Some("Save Draft".into()),
+                    ..Default::default()
+                }),
+                structure: Some(StructureAnchor {
+                    path: Some(vec![
+                        "form#editor".into(),
+                        "footer".into(),
+                        "button:nth-of-type(1)".into(),
+                    ]),
+                    parent: Some("footer".into()),
+                    sibling_index: Some(0),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            fallback_bounds: None,
+            confidence: None,
+        };
+
+        let mut edited = candidate("edited-btn", "Save Draft (Ctrl+S)", "save-v2");
+        edited.semantic = Some(CandidateSemantic {
+            role: Some("button".into()),
+            name: Some("Save Draft (Ctrl+S)".into()),
+            label: Some("Save Draft (Ctrl+S)".into()),
+            text: Some("Save Draft (Ctrl+S)".into()),
+            ..Default::default()
+        });
+        edited.structure = Some(CandidateStructure {
+            path: Some(vec![
+                "form#editor".into(),
+                "footer".into(),
+                "button:nth-of-type(1)".into(),
+            ]),
+            parent: Some("footer".into()),
+            sibling_index: Some(0),
+            ..Default::default()
+        });
+
+        let mut distractor = candidate("discard-btn", "Discard Draft", "discard");
+        distractor.semantic = Some(CandidateSemantic {
+            role: Some("button".into()),
+            name: Some("Discard Draft".into()),
+            label: Some("Discard Draft".into()),
+            text: Some("Discard Draft".into()),
+            ..Default::default()
+        });
+        distractor.structure = Some(CandidateStructure {
+            path: Some(vec![
+                "form#editor".into(),
+                "footer".into(),
+                "button:nth-of-type(2)".into(),
+            ]),
+            parent: Some("footer".into()),
+            sibling_index: Some(1),
+            ..Default::default()
+        });
+
+        let ranking = rank(
+            &target,
+            &AnchorConfig::default(),
+            Some("https://app.example.test"),
+            &[distractor, edited],
+        );
+        assert_eq!(ranking.decision, Decision::Auto);
+        assert_eq!(ranking.ranked[0].candidate.candidate_id, "edited-btn");
+
+        // Shortening the recorded label drops semantic confidence below auto threshold
+        // and surfaces the candidate for explicit confirmation instead of blind execution.
+        let mut shortened = candidate("short-btn", "Save", "save-short");
+        shortened.semantic = Some(CandidateSemantic {
+            role: Some("button".into()),
+            name: Some("Save".into()),
+            label: Some("Save".into()),
+            text: Some("Save".into()),
+            ..Default::default()
+        });
+        shortened.structure = Some(CandidateStructure {
+            path: Some(vec![
+                "form#editor".into(),
+                "footer".into(),
+                "button:nth-of-type(1)".into(),
+            ]),
+            parent: Some("footer".into()),
+            sibling_index: Some(0),
+            ..Default::default()
+        });
+
+        let shortened_ranking = rank(
+            &target,
+            &AnchorConfig::default(),
+            Some("https://app.example.test"),
+            &[shortened],
+        );
+        assert!(shortened_ranking.ranked[0].eligible);
+        assert!(!shortened_ranking.ranked[0].auto_eligible);
+        assert_eq!(
+            shortened_ranking.decision,
+            Decision::Confirm(ConfirmReason::LowConfidence)
+        );
+    }
+
+    #[test]
+    fn near_tie_decoy_is_rejected_from_auto_execution() {
+        let target = Target {
+            anchors: Anchors {
+                semantic: Some(SemanticAnchor {
+                    role: Some("button".into()),
+                    name: Some("搜索".into()),
+                    label: Some("搜索".into()),
+                    ..Default::default()
+                }),
+                structure: Some(StructureAnchor {
+                    path: Some(vec![
+                        "section.toolbar".into(),
+                        "button:nth-of-type(1)".into(),
+                    ]),
+                    parent: Some("section.toolbar".into()),
+                    sibling_index: Some(0),
+                    sibling_count: Some(2),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            fallback_bounds: None,
+            confidence: None,
+        };
+
+        let mut primary = candidate("primary-search", "搜索", "rand-101");
+        primary.semantic = Some(CandidateSemantic {
+            role: Some("button".into()),
+            name: Some("搜索".into()),
+            label: Some("搜索".into()),
+            ..Default::default()
+        });
+        primary.structure = Some(CandidateStructure {
+            path: Some(vec![
+                "section.toolbar".into(),
+                "button:nth-of-type(1)".into(),
+            ]),
+            parent: Some("section.toolbar".into()),
+            sibling_index: Some(0),
+            sibling_count: Some(2),
+            ..Default::default()
+        });
+
+        let mut decoy = primary.clone();
+        decoy.candidate_id = "decoy-search".into();
+        decoy.structure = Some(CandidateStructure {
+            path: Some(vec![
+                "section.toolbar".into(),
+                "button:nth-of-type(1)".into(),
+            ]),
+            parent: Some("section.toolbar".into()),
+            sibling_index: Some(1),
+            sibling_count: Some(2),
+            ..Default::default()
+        });
+
+        let ranking = rank(
+            &target,
+            &AnchorConfig::default(),
+            Some("https://app.example.test"),
+            &[decoy, primary],
+        );
+        assert_eq!(
+            ranking.decision,
+            Decision::Confirm(ConfirmReason::Ambiguous)
+        );
+        assert!(ranking.ranked[0].eligible && ranking.ranked[1].eligible);
+        assert!(
+            ranking.ranked[0].total - ranking.ranked[1].total
+                < AnchorConfig::default().ambiguity_margin
+        );
+    }
+
+    #[test]
+    fn recycled_native_id_without_matching_semantics_requires_confirmation() {
+        let target = Target {
+            anchors: Anchors {
+                native_identity: Some(NativeIdentity {
+                    kind: "uia-automation-id".into(),
+                    value: "PrimaryActionBtn".into(),
+                }),
+                semantic: Some(SemanticAnchor {
+                    role: Some("button".into()),
+                    name: Some("Export Report".into()),
+                    text: Some("Export Report".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            fallback_bounds: None,
+            confidence: None,
+        };
+
+        let mut recycled = candidate("recycled-btn", "Delete Workspace", "unused");
+        recycled.native_identity = Some(NativeIdentity {
+            kind: "uia-automation-id".into(),
+            value: "PrimaryActionBtn".into(),
+        });
+        recycled.semantic = Some(CandidateSemantic {
+            role: Some("button".into()),
+            name: Some("Delete Workspace".into()),
+            text: Some("Delete Workspace".into()),
+            ..Default::default()
+        });
+        recycled.structure = None;
+
+        let ranking = rank(
+            &target,
+            &AnchorConfig::default(),
+            Some("https://app.example.test"),
+            &[recycled],
+        );
+        assert!(ranking.ranked[0].eligible);
+        assert!(!ranking.ranked[0].auto_eligible);
+        assert_eq!(
+            ranking.decision,
+            Decision::Confirm(ConfirmReason::NativeOnly)
+        );
+    }
 }
