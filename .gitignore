@@ -21,6 +21,7 @@ artifacts/intentbridge-*.zip
 artifacts/intentbridge-*.tar.gz
 artifacts/SHA256SUMS
 apps/android-app/app/src/main/jniLibs/
+packages/engine-wasm/wasm/*.wasm
 **/.kotlin/
 .idea/
 .vscode/
